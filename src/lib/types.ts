@@ -1,12 +1,14 @@
+export type PermissionMode = 'ask' | 'accept_edits' | 'bypass';
 export type Kind = 'openai' | 'anthropic';
 
 export interface Provider { id: string; name: string; kind: Kind; baseUrl: string; hasKey: boolean }
 export interface Model { providerId: string; id: string; contextWindow: number; contextSource: 'api' | 'table' | 'default' | 'manual' }
-export interface Session { id: string; title: string; folder: string; providerId: string | null; model: string | null; createdAt: number; updatedAt: number; tools: boolean }
+export interface Session { id: string; title: string; folder: string; providerId: string | null; model: string | null; createdAt: number; updatedAt: number; tools: boolean; permission: PermissionMode }
 export type Part =
   | { type: 'text'; text: string }
   | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> | string }
-  | { type: 'tool_result'; id: string; content: string; isError: boolean };
+  | { type: 'tool_result'; id: string; content: string; isError: boolean }
+  | { type: 'summary'; text: string };
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool'; text: string; parts: Part[]; createdAt: number }
 export interface InstructionInfo { path: string; scope: 'global' | 'project'; tokens: number }
 export interface ContextUsage {
@@ -15,9 +17,13 @@ export interface ContextUsage {
   instructions: InstructionInfo[];
 }
 
+export interface PermissionRequest { id: string; toolCallId: string; tool: string; args: Record<string, unknown> | string }
+
 export type TurnEvent =
   | { type: 'saved'; message: Message }
   | { type: 'delta'; text: string }
   | { type: 'usage'; input: number; output: number }
+  | { type: 'permission'; request: PermissionRequest }
+  | { type: 'status'; text: string }
   | { type: 'done' }
   | { type: 'error'; message: string };

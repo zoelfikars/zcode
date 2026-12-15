@@ -36,6 +36,8 @@
   }
 </script>
 
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (store.showProviders = false)} />
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="overlay" onclick={() => (store.showProviders = false)}>
   <div class="dialog" onclick={(e) => e.stopPropagation()}>

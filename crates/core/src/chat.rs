@@ -1,29 +1,55 @@
-//! Satu giliran chat = loop agent: stream jawaban, kalau model memanggil tool maka jalankan,
-//! kirim hasilnya balik, ulangi sampai model selesai (atau dibatalkan / kena batas langkah).
+//! Satu giliran chat = loop agent: stream jawaban, kalau model memanggil tool maka (minta izin lalu)
+//! jalankan, kirim hasilnya balik, ulangi sampai model selesai, dibatalkan, atau kena batas langkah.
 
-use crate::context::estimate_tokens;
-use crate::db::Core;
+use crate::context::{estimate_tokens, DEFAULT_WINDOW};
+use crate::db::{new_id, Core};
 use crate::error::{Error, Result};
-use crate::provider::{self, ChatMessage, Event, Part};
+use crate::provider::{self, ChatMessage, Event, Part, ToolCall};
 use crate::tools;
 use crate::types::*;
 use crate::{instructions, secrets};
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 /// Batas putaran model↔tool dalam satu giliran, supaya loop tidak liar.
 const MAX_STEPS: usize = 25;
+/// Kompaksi otomatis dijalankan sebelum giliran baru kalau context sudah segini penuh.
+pub const AUTO_COMPACT_RATIO: f64 = 0.85;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    /// Izinkan tool ini untuk sisa sesi (hanya di memori).
+    Always,
+    Deny,
+    Cancelled,
+}
 
 #[derive(Clone, Debug, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub id: String,
+    pub tool_call_id: String,
+    pub tool: String,
+    pub args: Value,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum TurnEvent {
-    /// Sebuah pesan (user, assistant, atau tool) sudah tersimpan.
+    /// Sebuah pesan (user, assistant, tool, atau ringkasan) sudah tersimpan.
     Saved { message: Message },
     /// Potongan teks jawaban yang sedang mengalir.
     Delta { text: String },
     Usage { input: u32, output: u32 },
+    /// Menunggu keputusan user (jawab lewat `Core::respond_permission`).
+    Permission { request: PermissionRequest },
+    /// Info proses singkat untuk ditampilkan, mis. "Compacting…".
+    Status { text: String },
     Done,
     Error { message: String },
 }
@@ -31,12 +57,18 @@ pub enum TurnEvent {
 const BASE_PROMPT: &str = "You are zcode, a helpful AI assistant for software projects. \
 Answer concisely and use Markdown for formatting. Follow the project instructions below when present.";
 
-const TOOLS_PROMPT: &str = "You can explore the project with the read, glob and grep tools. \
-Paths are relative to the working directory. Prefer grep/glob to find things instead of guessing paths, \
-and read a file before making claims about its contents. You cannot modify files yet.";
+const TOOLS_PROMPT: &str = "You can work on the project with these tools: read, glob, grep (read-only) and \
+edit, write, bash (they change things and may require the user's permission). Paths are relative to the working directory. \
+Prefer grep/glob to find things instead of guessing paths, and read a file before editing it. \
+Prefer edit over rewriting a whole file with write. If the user denies an action, do not retry it; \
+explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive.";
 
 pub fn build_system(folder: &str, files: &[InstructionFile], tools_on: bool) -> String {
-    let mut s = format!("{BASE_PROMPT}\n\nWorking directory: {folder}\nPlatform: {}\n", std::env::consts::OS);
+    let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
+    let mut s = format!(
+        "{BASE_PROMPT}\n\nWorking directory: {folder}\nPlatform: {}\nShell for bash tool: {shell}\n",
+        std::env::consts::OS
+    );
     if tools_on {
         s.push('\n');
         s.push_str(TOOLS_PROMPT);
@@ -48,12 +80,12 @@ pub fn build_system(folder: &str, files: &[InstructionFile], tools_on: bool) -> 
     s
 }
 
-fn message_tokens(m: &ChatMessage) -> u32 {
+pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
     4 + m
         .parts
         .iter()
         .map(|p| match p {
-            Part::Text { text } => estimate_tokens(text),
+            Part::Text { text } | Part::Summary { text } => estimate_tokens(text),
             Part::ToolCall { name, args, .. } => estimate_tokens(name) + estimate_tokens(&args.to_string()),
             Part::ToolResult { content, .. } => estimate_tokens(content),
         })
@@ -67,7 +99,109 @@ fn tools_tokens() -> u32 {
         .sum()
 }
 
+pub(crate) struct Conn {
+    pub kind: Kind,
+    pub base: String,
+    pub key: String,
+    pub model: String,
+    pub provider_id: String,
+}
+
+async fn exec_tool(folder: &Path, c: &ToolCall, cancel: &Notify) -> (String, bool, bool) {
+    if c.name == "bash" {
+        let o = tools::run_bash(folder, &c.args, cancel).await;
+        return (o.text, o.is_error, o.cancelled);
+    }
+    let (f, n, a) = (folder.to_path_buf(), c.name.clone(), c.args.clone());
+    let job = tokio::task::spawn_blocking(move || tools::execute(&f, &n, &a).map_err(|e| e.to_string()));
+    tokio::select! {
+        r = job => match r {
+            Ok(Ok(out)) => (out, false, false),
+            Ok(Err(e)) => (format!("Error: {e}"), true, false),
+            Err(e) => (format!("Error: tool crashed: {e}"), true, false),
+        },
+        _ = cancel.notified() => ("Cancelled by user.".to_string(), true, true),
+    }
+}
+
 impl Core {
+    /// Jawab permintaan izin dari UI. Id yang sudah tidak berlaku diabaikan.
+    pub fn respond_permission(&self, request_id: &str, decision: Decision) {
+        if let Some(tx) = self.pending.lock().expect("pending mutex").remove(request_id) {
+            let _ = tx.send(decision);
+        }
+    }
+
+    /// Cabut semua "always allow" untuk sesi ini.
+    pub fn reset_permissions(&self, session_id: &str) {
+        self.always.lock().expect("always mutex").remove(session_id);
+    }
+
+    fn auto_allowed(&self, session_id: &str, tool: &str) -> Result<bool> {
+        let mode = self.get_session(session_id)?.permission;
+        let by_mode = match mode.as_str() {
+            "bypass" => true,
+            "accept_edits" => tools::is_edit(tool),
+            _ => false,
+        };
+        let always = self.always.lock().expect("always mutex").get(session_id).is_some_and(|s| s.contains(tool));
+        Ok(by_mode || always)
+    }
+
+    async fn ask(
+        &self,
+        session_id: &str,
+        call: &ToolCall,
+        cancel: &Notify,
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+    ) -> Decision {
+        let id = new_id();
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("pending mutex").insert(id.clone(), tx);
+        emit(TurnEvent::Permission {
+            request: PermissionRequest {
+                id: id.clone(),
+                tool_call_id: call.id.clone(),
+                tool: call.name.clone(),
+                args: call.args.clone(),
+            },
+        });
+        let d = tokio::select! {
+            r = rx => r.unwrap_or(Decision::Deny),
+            _ = cancel.notified() => Decision::Cancelled,
+        };
+        self.pending.lock().expect("pending mutex").remove(&id);
+        if d == Decision::Always {
+            self.always.lock().expect("always mutex").entry(session_id.into()).or_default().insert(call.name.clone());
+        }
+        d
+    }
+
+    pub(crate) fn conn_info(&self, s: &Session) -> Result<Conn> {
+        let (Some(pid), Some(model)) = (s.provider_id.clone(), s.model.clone()) else {
+            return Err(Error::msg("pilih provider dan model dulu"));
+        };
+        let (kind, base): (String, String) = self.conn().query_row(
+            "SELECT kind, base_url FROM providers WHERE id=?1",
+            [&pid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let key = secrets::get(&pid)?.unwrap_or_default();
+        Ok(Conn { kind: Kind::parse(&kind)?, base, key, model, provider_id: pid })
+    }
+
+    pub(crate) fn save(
+        &self,
+        session_id: &str,
+        role: &str,
+        parts: &[Part],
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+    ) -> Result<()> {
+        let message = self.insert_message(session_id, role, parts)?;
+        emit(TurnEvent::Saved { message });
+        Ok(())
+    }
+
     pub async fn run_turn(
         &self,
         session_id: &str,
@@ -79,12 +213,6 @@ impl Core {
             Ok(()) => emit(TurnEvent::Done),
             Err(e) => emit(TurnEvent::Error { message: e.to_string() }),
         }
-        Ok(())
-    }
-
-    fn save(&self, session_id: &str, role: &str, parts: &[Part], emit: &mut (impl FnMut(TurnEvent) + Send)) -> Result<()> {
-        let message = self.insert_message(session_id, role, parts)?;
-        emit(TurnEvent::Saved { message });
         Ok(())
     }
 
@@ -100,16 +228,22 @@ impl Core {
             return Err(Error::msg("pesan kosong"));
         }
         let session = self.get_session(session_id)?;
-        let (Some(pid), Some(model)) = (session.provider_id.clone(), session.model.clone()) else {
-            return Err(Error::msg("pilih provider dan model dulu"));
-        };
-        let (kind, base): (String, String) = self.conn().query_row(
-            "SELECT kind, base_url FROM providers WHERE id=?1",
-            [&pid],
+        let c = self.conn_info(&session)?;
+
+        // Kompaksi otomatis sebelum pesan baru masuk, supaya request tidak melewati batas context.
+        let (last_in, last_out): (u32, u32) = self.conn().query_row(
+            "SELECT last_input, last_output FROM sessions WHERE id=?1",
+            [session_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let kind = Kind::parse(&kind)?;
-        let key = secrets::get(&pid)?.unwrap_or_default();
+        let window = self.window_for(&c.provider_id, &c.model);
+        if last_in > 0 && (last_in + last_out) as f64 >= window as f64 * AUTO_COMPACT_RATIO {
+            emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
+            if !self.compact_inner(session_id, cancel, emit).await? {
+                // dibatalkan saat kompaksi
+                return Ok(());
+            }
+        }
 
         self.save(session_id, "user", &[Part::Text { text: text.into() }], emit)?;
         if session.title == "New chat" {
@@ -129,10 +263,10 @@ impl Core {
             let mut usage: Option<(u32, u32)> = None;
             let result = provider::stream_chat(
                 &self.http,
-                kind,
-                &base,
-                &key,
-                &model,
+                c.kind,
+                &c.base,
+                &c.key,
+                &c.model,
                 &system,
                 &history,
                 &defs,
@@ -159,8 +293,8 @@ impl Core {
             if !answer.is_empty() {
                 parts.push(Part::Text { text: answer });
             }
-            for c in &calls {
-                parts.push(Part::ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() });
+            for call in &calls {
+                parts.push(Part::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
             }
             if !parts.is_empty() {
                 self.save(session_id, "assistant", &parts, emit)?;
@@ -181,22 +315,37 @@ impl Core {
             // Jalankan tool satu per satu. Kalau dibatalkan di tengah, sisanya diberi hasil "Cancelled".
             let mut results: Vec<Part> = Vec::with_capacity(calls.len());
             let mut stopped = false;
-            for c in calls {
+            for call in calls {
                 let (content, is_error) = if stopped {
                     ("Cancelled by user.".to_string(), true)
                 } else {
-                    let (f, n, a) = (folder.clone(), c.name.clone(), c.args.clone());
-                    let job = tokio::task::spawn_blocking(move || tools::execute(&f, &n, &a).map_err(|e| e.to_string()));
-                    tokio::select! {
-                        r = job => match r {
-                            Ok(Ok(out)) => (out, false),
-                            Ok(Err(e)) => (format!("Error: {e}"), true),
-                            Err(e) => (format!("Error: tool crashed: {e}"), true),
-                        },
-                        _ = cancel.notified() => { stopped = true; ("Cancelled by user.".to_string(), true) }
+                    let mut go = true;
+                    if tools::needs_permission(&call.name) && !self.auto_allowed(session_id, &call.name)? {
+                        match self.ask(session_id, &call, cancel, emit).await {
+                            Decision::Allow | Decision::Always => {}
+                            Decision::Deny => go = false,
+                            Decision::Cancelled => {
+                                stopped = true;
+                                go = false;
+                            }
+                        }
+                    }
+                    if stopped {
+                        ("Cancelled by user.".to_string(), true)
+                    } else if !go {
+                        (
+                            "The user denied permission for this action. Do not retry it; explain what you wanted \
+to do and ask how to proceed."
+                                .to_string(),
+                            true,
+                        )
+                    } else {
+                        let (out, is_error, was_cancelled) = exec_tool(&folder, &call, cancel).await;
+                        stopped = was_cancelled;
+                        (out, is_error)
                     }
                 };
-                results.push(Part::ToolResult { id: c.id, content, is_error });
+                results.push(Part::ToolResult { id: call.id, content, is_error });
             }
             self.save(session_id, "tool", &results, emit)?;
             if stopped {
@@ -228,7 +377,7 @@ impl Core {
         let estimated = system_tokens + instruction_tokens + tool_tokens + message_tokens;
         let window = match (&s.provider_id, &s.model) {
             (Some(p), Some(m)) => self.window_for(p, m),
-            _ => crate::context::DEFAULT_WINDOW,
+            _ => DEFAULT_WINDOW,
         };
         // Setelah satu giliran selesai, usage API = isi context saat ini (input + jawaban).
         let (used, exact) = if last_in > 0 { (last_in + last_out, true) } else { (estimated, false) };

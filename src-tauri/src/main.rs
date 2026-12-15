@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::{Manager, State};
 use tokio::sync::Notify;
-use zcode_core::chat::TurnEvent;
+use zcode_core::chat::{Decision, TurnEvent};
 use zcode_core::types::*;
 use zcode_core::{Core, Error};
 
@@ -106,22 +106,42 @@ async fn send_message(
     text: String,
     on_event: Channel<TurnEvent>,
 ) -> Res<()> {
-    let cancel = Arc::new(Notify::new());
-    {
-        let mut running = s.running.lock().expect("running mutex");
-        if running.contains_key(&session_id) {
-            return Err(Error::msg("sesi ini masih menjawab"));
-        }
-        running.insert(session_id.clone(), cancel.clone());
-    }
+    let cancel = begin(&s, &session_id)?;
     let core = s.core.clone();
-    let res = core
-        .run_turn(&session_id, &text, &cancel, |ev| {
-            let _ = on_event.send(ev);
-        })
-        .await;
-    s.running.lock().expect("running mutex").remove(&session_id);
+    let res = core.run_turn(&session_id, &text, &cancel, |ev| { let _ = on_event.send(ev); }).await;
+    end(&s, &session_id);
     res
+}
+
+#[tauri::command]
+async fn compact_session(s: State<'_, AppState>, session_id: String, on_event: Channel<TurnEvent>) -> Res<()> {
+    let cancel = begin(&s, &session_id)?;
+    let core = s.core.clone();
+    let res = core.compact_session(&session_id, &cancel, |ev| { let _ = on_event.send(ev); }).await;
+    end(&s, &session_id);
+    res
+}
+
+#[tauri::command]
+fn respond_permission(s: State<'_, AppState>, request_id: String, decision: String) -> Res<()> {
+    let d: Decision = serde_json::from_value(serde_json::Value::String(decision))?;
+    s.core.respond_permission(&request_id, d);
+    Ok(())
+}
+
+#[tauri::command]
+fn reset_permissions(s: State<'_, AppState>, session_id: String) {
+    s.core.reset_permissions(&session_id);
+}
+
+#[tauri::command]
+fn set_session_permission(s: State<'_, AppState>, id: String, mode: String) -> Res<()> {
+    s.core.set_session_permission(&id, &mode)
+}
+
+#[tauri::command]
+fn git_branch(folder: String) -> Option<String> {
+    zcode_core::git::branch(std::path::Path::new(&folder))
 }
 
 #[tauri::command]
@@ -129,6 +149,21 @@ fn stop_generation(s: State<'_, AppState>, session_id: String) {
     if let Some(n) = s.running.lock().expect("running mutex").get(&session_id) {
         n.notify_one();
     }
+}
+
+/// Tandai sesi sedang berjalan (satu giliran per sesi). Mengembalikan handle pembatalan.
+fn begin(s: &AppState, session_id: &str) -> Res<Arc<Notify>> {
+    let mut running = s.running.lock().expect("running mutex");
+    if running.contains_key(session_id) {
+        return Err(Error::msg("sesi ini masih bekerja"));
+    }
+    let cancel = Arc::new(Notify::new());
+    running.insert(session_id.to_string(), cancel.clone());
+    Ok(cancel)
+}
+
+fn end(s: &AppState, session_id: &str) {
+    s.running.lock().expect("running mutex").remove(session_id);
 }
 
 fn main() {
@@ -158,6 +193,11 @@ fn main() {
             context_usage,
             send_message,
             stop_generation,
+            compact_session,
+            respond_permission,
+            reset_permissions,
+            set_session_permission,
+            git_branch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running zcode");

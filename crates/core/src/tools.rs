@@ -68,12 +68,64 @@ Returns matches as path:line: text.",
                 "required": ["pattern"]
             }),
         },
+        ToolDef {
+            name: "edit",
+            description: "Replace text in an existing file. old_string must match exactly (including whitespace) and be \
+unique in the file unless replace_all is true. Read the file first. Requires user permission.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path, relative to the working directory"},
+                    "old_string": {"type": "string", "description": "Exact text to replace"},
+                    "new_string": {"type": "string", "description": "Replacement text"},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)"}
+                },
+                "required": ["path", "old_string", "new_string"]
+            }),
+        },
+        ToolDef {
+            name: "write",
+            description: "Create a file or overwrite it completely with the given content. Parent folders are created. \
+Prefer edit for small changes to existing files. Requires user permission.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path, relative to the working directory"},
+                    "content": {"type": "string", "description": "Full file content"}
+                },
+                "required": ["path", "content"]
+            }),
+        },
+        ToolDef {
+            name: "bash",
+            description: "Run a shell command in the working directory and return its output and exit code. \
+On Windows the shell is PowerShell; elsewhere sh. Use for builds, tests, git and other commands. \
+Requires user permission.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Command to run"},
+                    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)"}
+                },
+                "required": ["command"]
+            }),
+        },
     ]
 }
 
 /// Ringkasan argumen untuk UI / log.
 pub fn is_known(name: &str) -> bool {
-    matches!(name, "read" | "glob" | "grep")
+    matches!(name, "read" | "glob" | "grep" | "edit" | "write" | "bash")
+}
+
+/// Tool yang mengubah sesuatu dan karena itu butuh izin (kecuali mode mengizinkan).
+pub fn needs_permission(name: &str) -> bool {
+    matches!(name, "edit" | "write" | "bash")
+}
+
+/// Tool edit file (boleh otomatis di mode "accept_edits").
+pub fn is_edit(name: &str) -> bool {
+    matches!(name, "edit" | "write")
 }
 
 pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
@@ -81,6 +133,9 @@ pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
         "read" => read(folder, serde_json::from_value(args.clone())?)?,
         "glob" => glob(folder, serde_json::from_value(args.clone())?)?,
         "grep" => grep(folder, serde_json::from_value(args.clone())?)?,
+        "edit" => edit(folder, serde_json::from_value(args.clone())?)?,
+        "write" => write(folder, serde_json::from_value(args.clone())?)?,
+        "bash" => return Err(Error::msg("bash dijalankan lewat run_bash (async)")),
         other => return Err(Error::msg(format!("tool tidak dikenal: {other}"))),
     };
     Ok(truncate(out))
@@ -266,6 +321,229 @@ fn grep(root: &Path, a: GrepArgs) -> Result<String> {
     Ok(s)
 }
 
+// ---------- tool yang menulis ----------
+
+/// Seperti `resolve`, tapi file boleh belum ada: yang dikanonisasi adalah ancestor terdekat yang ada.
+fn resolve_for_write(root: &Path, rel: &str) -> Result<PathBuf> {
+    let root = root.canonicalize().map_err(|e| Error::msg(format!("folder sesi tidak bisa dibuka: {e}")))?;
+    let p = Path::new(rel);
+    let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+    let mut existing = joined.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = vec![];
+    while !existing.exists() {
+        tail.push(existing.file_name().ok_or_else(|| Error::msg(format!("path tidak valid: {rel}")))?);
+        existing = existing.parent().ok_or_else(|| Error::msg(format!("path tidak valid: {rel}")))?;
+    }
+    let mut full = existing.canonicalize()?;
+    for part in tail.into_iter().rev() {
+        if part == ".." || part == "." {
+            return Err(Error::msg(format!("path tidak valid: {rel}")));
+        }
+        full.push(part);
+    }
+    if !full.starts_with(&root) {
+        return Err(Error::msg(format!("path di luar folder project ditolak: {rel}")));
+    }
+    if full.strip_prefix(&root).is_ok_and(|r| r.components().any(|c| c.as_os_str() == ".git")) {
+        return Err(Error::msg("menulis ke dalam .git ditolak"));
+    }
+    Ok(full)
+}
+
+#[derive(Deserialize)]
+struct EditArgs {
+    path: String,
+    old_string: String,
+    new_string: String,
+    replace_all: Option<bool>,
+}
+
+fn edit(root: &Path, a: EditArgs) -> Result<String> {
+    if a.old_string.is_empty() {
+        return Err(Error::msg("old_string kosong; gunakan write untuk membuat file"));
+    }
+    if a.old_string == a.new_string {
+        return Err(Error::msg("old_string dan new_string sama"));
+    }
+    let p = resolve(root, &a.path)?;
+    if p.is_dir() {
+        return Err(Error::msg("path adalah folder"));
+    }
+    let bytes = fs::read(&p)?;
+    if looks_binary(&bytes) {
+        return Err(Error::msg("file biner tidak bisa diedit"));
+    }
+    let content = String::from_utf8(bytes).map_err(|_| Error::msg("file bukan UTF-8, tidak bisa diedit"))?;
+    // File CRLF: model biasanya menulis LF. Samakan supaya cocok, dan pertahankan CRLF di hasil.
+    let crlf = content.contains("\r\n");
+    let norm = |s: &str| if crlf { s.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.to_string() };
+    let (old, new) = (norm(&a.old_string), norm(&a.new_string));
+    let count = content.matches(&old).count();
+    if count == 0 {
+        return Err(Error::msg("old_string tidak ditemukan; pastikan teksnya persis sama (spasi/indentasi). Baca file dulu."));
+    }
+    let all = a.replace_all.unwrap_or(false);
+    if count > 1 && !all {
+        return Err(Error::msg(format!(
+            "old_string cocok di {count} tempat; tambahkan konteks agar unik atau set replace_all"
+        )));
+    }
+    let updated = if all { content.replace(&old, &new) } else { content.replacen(&old, &new, 1) };
+    fs::write(&p, updated)?;
+    Ok(format!("Edited {} ({} replacement{})", display(root, &p), if all { count } else { 1 }, if all && count != 1 { "s" } else { "" }))
+}
+
+#[derive(Deserialize)]
+struct WriteArgs {
+    path: String,
+    content: String,
+}
+
+fn write(root: &Path, a: WriteArgs) -> Result<String> {
+    let p = resolve_for_write(root, &a.path)?;
+    if p.is_dir() {
+        return Err(Error::msg("path adalah folder"));
+    }
+    let existed = p.exists();
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&p, &a.content)?;
+    Ok(format!(
+        "{} {} ({} lines)",
+        if existed { "Overwrote" } else { "Created" },
+        display(root, &p),
+        a.content.lines().count()
+    ))
+}
+
+pub struct BashOutcome {
+    pub text: String,
+    pub is_error: bool,
+    pub cancelled: bool,
+}
+
+const BASH_DEFAULT_MS: u64 = 120_000;
+const BASH_MAX_MS: u64 = 600_000;
+const BASH_PIPE_CAP: usize = 256 * 1024;
+
+#[derive(Deserialize)]
+struct BashArgs {
+    command: String,
+    timeout_ms: Option<u64>,
+}
+
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    while let Ok(n) = r.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        if out.len() < BASH_PIPE_CAP {
+            out.extend_from_slice(&buf[..n.min(BASH_PIPE_CAP - out.len())]);
+        }
+    }
+    out
+}
+
+fn kill_tree(pid: Option<u32>) {
+    #[cfg(windows)]
+    if let Some(pid) = pid {
+        // `taskkill /T` mematikan juga proses anak (powershell -> node/cargo/dll).
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
+/// Jalankan perintah shell di `folder`. Tidak disandbox: karena itu selalu lewat izin.
+pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify) -> BashOutcome {
+    let fail = |m: String| BashOutcome { text: m, is_error: true, cancelled: false };
+    let a: BashArgs = match serde_json::from_value(args.clone()) {
+        Ok(a) => a,
+        Err(e) => return fail(format!("Error: argumen tidak valid: {e}")),
+    };
+    let timeout = std::time::Duration::from_millis(a.timeout_ms.unwrap_or(BASH_DEFAULT_MS).clamp(1000, BASH_MAX_MS));
+
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("powershell.exe");
+        // Paksa output UTF-8 supaya karakter non-ASCII tidak rusak.
+        let script = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {}", a.command);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        c
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", &a.command]);
+        c
+    };
+    cmd.current_dir(folder)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return fail(format!("Error: gagal menjalankan shell: {e}")),
+    };
+    let pid = child.id();
+    let out_task = tokio::spawn(drain(child.stdout.take().expect("piped")));
+    let err_task = tokio::spawn(drain(child.stderr.take().expect("piped")));
+
+    enum End {
+        Exit(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let end = tokio::select! {
+        r = child.wait() => End::Exit(r),
+        _ = tokio::time::sleep(timeout) => End::Timeout,
+        _ = cancel.notified() => End::Cancelled,
+    };
+    if !matches!(end, End::Exit(_)) {
+        kill_tree(pid);
+        let _ = child.kill().await;
+    }
+    let stdout = String::from_utf8_lossy(&out_task.await.unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_task.await.unwrap_or_default()).into_owned();
+
+    let mut text = stdout.trim_end().to_string();
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("[stderr]\n");
+        text.push_str(stderr.trim_end());
+    }
+    match end {
+        End::Exit(Ok(st)) => {
+            let code = st.code().unwrap_or(-1);
+            if code != 0 {
+                text.push_str(&format!("\n[exit code: {code}]"));
+            } else if text.is_empty() {
+                text = "(no output)".into();
+            }
+            BashOutcome { text: truncate(text), is_error: code != 0, cancelled: false }
+        }
+        End::Exit(Err(e)) => fail(format!("Error: {e}")),
+        End::Timeout => {
+            text.push_str(&format!("\n[timed out after {} s and was killed]", timeout.as_secs()));
+            BashOutcome { text: truncate(text), is_error: true, cancelled: false }
+        }
+        End::Cancelled => BashOutcome { text: "Cancelled by user.".into(), is_error: true, cancelled: true },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +593,54 @@ mod tests {
         let only_ts = execute(&d, "grep", &json!({"pattern": "todo", "ignore_case": true, "glob": "*.ts"})).unwrap();
         assert!(only_ts.contains("b.ts") && !only_ts.contains("a.rs"));
         assert!(execute(&d, "grep", &json!({"pattern": "("})).is_err());
+    }
+
+    #[test]
+    fn edit_requires_unique_match_and_keeps_crlf() {
+        let d = fixture();
+        let f = d.join("c.txt");
+        fs::write(&f, "one\r\ntwo\r\ntwo\r\n").unwrap();
+        let e = execute(&d, "edit", &json!({"path": "c.txt", "old_string": "two", "new_string": "2"})).unwrap_err();
+        assert!(e.to_string().contains("2 tempat"));
+        // old_string multi-baris dengan LF tetap cocok ke file CRLF
+        execute(&d, "edit", &json!({"path": "c.txt", "old_string": "one\ntwo", "new_string": "uno\ndos"})).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "uno\r\ndos\r\ntwo\r\n");
+        let r = execute(&d, "edit", &json!({"path": "c.txt", "old_string": "two", "new_string": "2", "replace_all": true})).unwrap();
+        assert!(r.contains("1 replacement"));
+        assert!(execute(&d, "edit", &json!({"path": "c.txt", "old_string": "nope", "new_string": "x"})).is_err());
+        assert!(execute(&d, "edit", &json!({"path": "c.txt", "old_string": "", "new_string": "x"})).is_err());
+    }
+
+    #[test]
+    fn write_creates_nested_and_is_sandboxed() {
+        let d = fixture();
+        let r = execute(&d, "write", &json!({"path": "new/dir/x.txt", "content": "a\nb\n"})).unwrap();
+        assert!(r.starts_with("Created new/dir/x.txt"));
+        assert_eq!(fs::read_to_string(d.join("new/dir/x.txt")).unwrap(), "a\nb\n");
+        assert!(execute(&d, "write", &json!({"path": "new/dir/x.txt", "content": "z"})).unwrap().starts_with("Overwrote"));
+        for bad in ["../outside.txt", ".git/config", "new/../../outside.txt"] {
+            assert!(execute(&d, "write", &json!({"path": bad, "content": "x"})).is_err(), "{bad} harus ditolak");
+        }
+        assert!(!d.parent().unwrap().join("outside.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn bash_output_exit_code_and_timeout() {
+        let d = fixture();
+        let n = tokio::sync::Notify::new();
+        let ok = run_bash(&d, &json!({"command": "echo halo-bash"}), &n).await;
+        assert!(!ok.is_error && ok.text.contains("halo-bash"), "{}", ok.text);
+
+        let bad = run_bash(&d, &json!({"command": "exit 3"}), &n).await;
+        assert!(bad.is_error && bad.text.contains("exit code: 3"), "{}", bad.text);
+
+        // jalan di folder sesi
+        let pwd = run_bash(&d, &json!({"command": "(Get-Location).Path"}), &n).await;
+        assert!(pwd.text.contains("zcode-tools-"), "{}", pwd.text);
+
+        let t = std::time::Instant::now();
+        let slow = run_bash(&d, &json!({"command": "Start-Sleep 20", "timeout_ms": 1000}), &n).await;
+        assert!(slow.is_error && slow.text.contains("timed out"), "{}", slow.text);
+        assert!(t.elapsed().as_secs() < 10);
     }
 }

@@ -6,7 +6,7 @@ use crate::types::*;
 use crate::provider::{self, ChatMessage, Part};
 use crate::secrets;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,6 +44,10 @@ pub fn new_id() -> String {
 pub struct Core {
     pub(crate) db: Mutex<Connection>,
     pub(crate) http: reqwest::Client,
+    /// Permintaan izin yang menunggu jawaban UI.
+    pub(crate) pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::chat::Decision>>>,
+    /// Tool yang sudah "always allow" per sesi (hanya di memori).
+    pub(crate) always: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 impl Core {
@@ -56,8 +60,9 @@ impl Core {
         conn.execute_batch(SCHEMA)?;
         // Migrasi ringan: kolom `tools` ditambahkan belakangan. Error "duplicate column" diabaikan.
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN tools INTEGER NOT NULL DEFAULT 1", []);
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { db: Mutex::new(conn), http })
+        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -215,6 +220,7 @@ impl Core {
             created_at: now,
             updated_at: now,
             tools: true,
+            permission: "ask".into(),
         })
     }
 
@@ -228,13 +234,14 @@ impl Core {
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
             tools: r.get::<_, i64>(7)? != 0,
+            permission: r.get(8)?,
         })
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let c = self.conn();
         let mut s = c.prepare(
-            "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools FROM sessions ORDER BY updated_at DESC",
+            "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools,permission FROM sessions ORDER BY updated_at DESC",
         )?;
         let rows = s.query_map([], Self::row_session)?.collect::<std::result::Result<_, _>>()?;
         Ok(rows)
@@ -243,7 +250,7 @@ impl Core {
     pub fn get_session(&self, id: &str) -> Result<Session> {
         self.conn()
             .query_row(
-                "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools FROM sessions WHERE id=?1",
+                "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools,permission FROM sessions WHERE id=?1",
                 [id],
                 Self::row_session,
             )
@@ -270,6 +277,14 @@ impl Core {
             "UPDATE sessions SET provider_id=?2, model=?3 WHERE id=?1",
             params![id, provider_id, model],
         )?;
+        Ok(())
+    }
+
+    pub fn set_session_permission(&self, id: &str, mode: &str) -> Result<()> {
+        if !matches!(mode, "ask" | "accept_edits" | "bypass") {
+            return Err(Error::msg(format!("mode izin tidak dikenal: {mode}")));
+        }
+        self.conn().execute("UPDATE sessions SET permission=?2 WHERE id=?1", params![id, mode])?;
         Ok(())
     }
 
@@ -313,14 +328,18 @@ impl Core {
             let raw: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
             let parts = raw.into_iter().filter_map(|v| serde_json::from_value::<Part>(v).ok()).collect();
             ChatMessage { role, parts }
-        });
+        })
+        .collect::<Vec<_>>();
+        // Mulai dari ringkasan kompaksi terakhir; pesan sebelumnya tetap tampil di UI tapi tidak dikirim.
+        let start = msgs.iter().rposition(|m| m.parts.iter().any(|p| matches!(p, Part::Summary { .. }))).unwrap_or(0);
+        let msgs = msgs.into_iter().skip(start);
         if tools_on {
             return Ok(repair_tool_pairs(msgs.collect()));
         }
         Ok(msgs
             .filter(|m| m.role != "tool")
             .map(|mut m| {
-                m.parts.retain(|p| matches!(p, Part::Text { .. }));
+                m.parts.retain(|p| matches!(p, Part::Text { .. } | Part::Summary { .. }));
                 m
             })
             .filter(|m| !m.parts.is_empty())

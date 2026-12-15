@@ -2,18 +2,16 @@
   import { tick } from 'svelte';
   import { store } from '../lib/store.svelte';
   import type { Part } from '../lib/types';
-  import ContextBar from './ContextBar.svelte';
+  import Composer from './Composer.svelte';
+  import Icon from './Icon.svelte';
   import Markdown from './Markdown.svelte';
-  import ModelPicker from './ModelPicker.svelte';
+  import PermissionCard from './PermissionCard.svelte';
   import ToolCard from './ToolCard.svelte';
 
-  let input = $state('');
   let scroller: HTMLDivElement | undefined = $state();
-  let ta: HTMLTextAreaElement | undefined = $state();
   let stick = true;
 
   const a = $derived(store.active);
-  const ready = $derived(!!(a?.providerId && a?.model));
 
   // tool_call.id -> tool_result, diambil dari pesan role "tool"
   const results = $derived.by(() => {
@@ -30,91 +28,69 @@
 
   // Ikuti jawaban yang sedang mengalir, kecuali user scroll ke atas.
   $effect(() => {
-    store.messages.length; store.draft;
+    store.messages.length; store.draft; store.pending;
     if (stick) tick().then(() => scroller && (scroller.scrollTop = scroller.scrollHeight));
   });
-  $effect(() => { store.activeId; stick = true; ta?.focus(); });
-
-  function grow() {
-    if (!ta) return;
-    ta.style.height = 'auto';
-    ta.style.height = Math.min(ta.scrollHeight, 220) + 'px';
-  }
-
-  function submit() {
-    const t = input;
-    if (!t.trim() || store.busy || !ready) return;
-    input = '';
-    tick().then(grow);
-    stick = true;
-    store.send(t);
-  }
-
-  function onKey(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
-  }
+  $effect(() => { store.activeId; stick = true; });
 </script>
 
 {#if a}
   <section class="chat">
     <header class="top">
-      <div class="where trunc" title={a.folder}>📁 {a.folder}</div>
-      <label class="tg" title="Let the model read files in this folder (read, glob, grep)">
-        <input type="checkbox" checked={a.tools} onchange={(e) => store.setTools(e.currentTarget.checked)} /> Tools
-      </label>
-      <ModelPicker />
-      <ContextBar />
+      <span class="ttl trunc">{a.title}</span>
+      <span class="path trunc" title={a.folder}>{a.folder}</span>
     </header>
 
     <div class="msgs" bind:this={scroller} onscroll={onScroll}>
       <div class="col">
         {#each store.messages as m (m.id)}
-          {#if m.role === 'user'}
-            <div class="msg user"><div class="bubble">{m.text}</div></div>
+          {#if m.role === 'user' && m.parts[0]?.type === 'summary'}
+            <details class="compacted">
+              <summary><Icon name="compact" size={13} /> Conversation compacted <span class="muted">— earlier messages are summarized</span></summary>
+              <div class="sumbody"><Markdown text={m.parts[0].text} /></div>
+            </details>
+          {:else if m.role === 'user'}
+            <div class="msg user"><div class="ubox">{m.text}</div></div>
           {:else if m.role === 'assistant'}
             <div class="msg assistant">
               {#each m.parts as p}
                 {#if p.type === 'text'}
                   <Markdown text={p.text} />
                 {:else if p.type === 'tool_call'}
-                  <ToolCard call={p} result={results[p.id]} pending={store.busy} />
+                  <ToolCard call={p} result={results[p.id]} pending={store.busy} awaiting={store.pending?.toolCallId === p.id} />
                 {/if}
               {/each}
             </div>
           {/if}
         {/each}
+
         {#if store.busy}
           <div class="msg assistant">
-            {#if store.draft}<Markdown text={store.draft} streaming />{:else}<span class="typing">●●●</span>{/if}
+            {#if store.draft}<Markdown text={store.draft} streaming />{/if}
+            {#if !store.pending && !store.draft}
+              <div class="working"><span class="spin"></span> {store.statusText || 'Working…'}</div>
+            {/if}
           </div>
         {/if}
+        <PermissionCard />
+
         {#if !store.messages.length && !store.busy}
-          <div class="hint">Ask something about this project.{#if !ready} <br />Pick a model above first.{/if}</div>
+          <div class="hint">Ask something about this project.</div>
         {/if}
       </div>
     </div>
 
-    <footer class="composer">
-      <div class="col">
-        <div class="box">
-          <textarea bind:this={ta} bind:value={input} oninput={grow} onkeydown={onKey} rows="1"
-            placeholder={ready ? 'Message… (Enter to send, Shift+Enter for newline)' : 'Select a model to start'}></textarea>
-          {#if store.busy}
-            <button class="stop" onclick={() => store.stop()} title="Stop">■</button>
-          {:else}
-            <button class="primary send" onclick={submit} disabled={!input.trim() || !ready} title="Send">↑</button>
-          {/if}
-        </div>
-      </div>
-    </footer>
+    <Composer />
   </section>
 {:else}
   <section class="chat empty">
     <div class="welcome">
+      <div class="logo">z</div>
       <h1>zcode</h1>
+      <p class="muted">A light harness for any OpenAI-compatible or Anthropic API.</p>
       <ol>
         <li><button class="link" onclick={() => (store.showProviders = true)}>Add a provider</button> — URL + API key, models load automatically</li>
-        <li><button class="link" onclick={() => store.newSession()}>Start a chat</button> — pick a project folder</li>
+        <li><button class="link" onclick={() => store.newSession()}>Start a session</button> — pick a project folder</li>
       </ol>
     </div>
   </section>

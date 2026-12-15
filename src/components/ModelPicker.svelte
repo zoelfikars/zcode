@@ -1,14 +1,18 @@
 <script lang="ts">
   import { store } from '../lib/store.svelte';
+  import Icon from './Icon.svelte';
 
   let open = $state(false);
   let q = $state('');
 
   const label = $derived.by(() => {
     const a = store.active;
-    if (!a?.providerId || !a.model) return 'Select model';
-    const p = store.providers.find((p) => p.id === a.providerId);
-    return `${p?.name ?? '?'} / ${a.model}`;
+    return a?.providerId && a.model ? a.model : 'Select model';
+  });
+  const title = $derived.by(() => {
+    const a = store.active;
+    const p = store.providers.find((p) => p.id === a?.providerId);
+    return p && a?.model ? `${p.name} / ${a.model}` : 'Select model';
   });
 
   const groups = $derived(
@@ -24,12 +28,14 @@
   }
 </script>
 
-<div class="picker">
-  <button class="pick-btn" onclick={() => (open = !open)} title={label}>
-    <span class="trunc">{label}</span> <span class="caret">▾</span>
+<div class="anchor">
+  <button class="chip model" onclick={() => (open = !open)} {title}>
+    <span class="trunc">{label}</span> <Icon name="down" size={13} />
   </button>
   {#if open}
-    <div class="pop pick-pop">
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+    <div class="shield" onclick={() => (open = false)}></div>
+    <div class="pop up right pick-pop">
       <!-- svelte-ignore a11y_autofocus -->
       <input autofocus placeholder="Filter models…" bind:value={q} />
       <div class="pick-list">

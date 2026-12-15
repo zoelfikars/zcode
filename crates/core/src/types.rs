@@ -54,6 +54,8 @@ pub struct Session {
     pub created_at: i64,
     pub updated_at: i64,
     pub tools: bool,
+    /// ask | accept_edits | bypass
+    pub permission: String,
 }
 
 #[derive(Clone, Debug, Serialize)]

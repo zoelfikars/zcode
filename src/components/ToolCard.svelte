@@ -1,27 +1,69 @@
 <script lang="ts">
   import type { Part } from '../lib/types';
+  import DiffView from './DiffView.svelte';
+  import Icon from './Icon.svelte';
 
   type Call = Extract<Part, { type: 'tool_call' }>;
   type Result = Extract<Part, { type: 'tool_result' }>;
-  let { call, result, pending = false }: { call: Call; result?: Result; pending?: boolean } = $props();
+  let {
+    call,
+    result,
+    pending = false,
+    awaiting = false,
+  }: { call: Call; result?: Result; pending?: boolean; awaiting?: boolean } = $props();
 
   const MAX = 6000;
-  // Ringkasan argumen yang paling informatif untuk tiap tool.
+  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', bash: 'Run' };
+  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', bash: 'terminal' };
+
+  const a = $derived((typeof call.args === 'object' && call.args ? call.args : {}) as Record<string, any>);
   const summary = $derived.by(() => {
-    const a = (typeof call.args === 'object' && call.args ? call.args : {}) as Record<string, unknown>;
-    const main = a.path ?? a.pattern ?? '';
-    const extra = call.name === 'grep' && a.path ? ` in ${a.path}` : call.name === 'read' && a.offset ? `:${a.offset}` : '';
-    return `${main}${extra}`;
+    switch (call.name) {
+      case 'bash': return String(a.command ?? '').split('\n')[0];
+      case 'grep': return `${a.pattern ?? ''}${a.path ? ` in ${a.path}` : ''}`;
+      case 'glob': return String(a.pattern ?? '');
+      case 'read': return `${a.path ?? ''}${a.offset ? `:${a.offset}` : ''}`;
+      default: return String(a.path ?? '');
+    }
   });
+  const denied = $derived(!!result?.isError && /denied permission/i.test(result.content));
+  const state = $derived(
+    awaiting ? 'wait' : denied ? 'denied' : result ? (result.isError ? 'err' : 'ok') : pending ? 'run' : 'idle',
+  );
   const out = $derived(result ? (result.content.length > MAX ? result.content.slice(0, MAX) + '\n…' : result.content) : '');
-  const state = $derived(result ? (result.isError ? 'err' : 'ok') : pending ? 'run' : 'idle');
+  const showsDiff = $derived((call.name === 'edit' || call.name === 'write') && !denied);
 </script>
 
-<details class="tool {state}">
+<details class="tool {state}" open={showsDiff && state !== 'idle' && !awaiting}>
   <summary>
-    <span class="ti">{state === 'run' ? '◌' : state === 'err' ? '✕' : state === 'ok' ? '✓' : '·'}</span>
-    <b>{call.name}</b>
+    <span class="ti">
+      {#if state === 'run'}<span class="spin"></span>
+      {:else if state === 'wait'}<Icon name="shield" size={13} />
+      {:else if state === 'ok'}<Icon name="check" size={13} />
+      {:else if state === 'err' || state === 'denied'}<Icon name="x" size={13} />
+      {:else}<Icon name={ICON[call.name] ?? 'wrench'} size={13} />{/if}
+    </span>
+    <b>{LABEL[call.name] ?? call.name}</b>
     <span class="targ trunc">{summary}</span>
+    {#if awaiting}<span class="badge wait">needs permission</span>{/if}
+    {#if denied}<span class="badge">denied</span>{/if}
   </summary>
-  {#if result}<pre>{out}</pre>{:else if pending}<div class="muted pad">Running…</div>{/if}
+  {#if !awaiting}
+    <div class="tbody">
+      {#if call.name === 'edit'}
+        <DiffView removed={String(a.old_string ?? '')} added={String(a.new_string ?? '')} />
+      {:else if call.name === 'write'}
+        <DiffView added={String(a.content ?? '')} />
+      {:else if call.name === 'bash'}
+        <pre class="cmd">{a.command ?? ''}</pre>
+      {/if}
+      {#if result && !(showsDiff && !result.isError)}
+        <pre class="res">{out}</pre>
+      {:else if result}
+        <div class="rline">{result.content}</div>
+      {:else if pending}
+        <div class="rline">Waiting…</div>
+      {/if}
+    </div>
+  {/if}
 </details>

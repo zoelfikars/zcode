@@ -31,6 +31,8 @@ pub enum Part {
         #[serde(default)]
         is_error: bool,
     },
+    /// Ringkasan hasil kompaksi; menggantikan semua pesan sebelumnya saat dikirim ke model.
+    Summary { text: String },
 }
 
 /// role: "user" | "assistant" | "tool"
@@ -47,7 +49,13 @@ impl ChatMessage {
     pub fn joined_text(&self) -> String {
         self.parts
             .iter()
-            .filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None })
+            .filter_map(|p| match p {
+                Part::Text { text } => Some(text.clone()),
+                Part::Summary { text } => Some(format!(
+                    "[Summary of the earlier conversation; the context was compacted]\n\n{text}"
+                )),
+                _ => None,
+            })
             .collect()
     }
 }

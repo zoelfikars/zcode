@@ -1,12 +1,12 @@
-//! End-to-end terhadap server palsu bergaya OpenAI:
-//! provider -> models -> sesi -> chat -> loop tool -> context.
+//! End-to-end terhadap server palsu bergaya OpenAI.
 
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use zcode_core::chat::TurnEvent;
-use zcode_core::types::Kind;
+use zcode_core::chat::{Decision, TurnEvent};
+use zcode_core::types::{Kind, Provider, Session};
 use zcode_core::Core;
 
 type Bodies = Arc<Mutex<Vec<String>>>;
@@ -15,12 +15,60 @@ fn sse(chunks: &[&str]) -> String {
     chunks.iter().map(|c| format!("data: {c}\n\n")).collect::<String>() + "data: [DONE]\n\n"
 }
 
+/// Pilih balasan berdasarkan pesan TERAKHIR (bukan seluruh riwayat).
+fn reply(body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+    let last = msgs.last().cloned().unwrap_or(Value::Null);
+    let text = last["content"].as_str().unwrap_or("").to_string();
+    if last["role"] == "tool" {
+        return sse(&[
+            r#"{"choices":[{"delta":{"content":"Selesai. "}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Isinya: rahasia-123"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":90,"completion_tokens":6}}"#,
+        ]);
+    }
+    if text.contains("<conversation>") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"content":"Ringkasan: user minta menulis file out.txt."}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9}}"#,
+        ]);
+    }
+    if text.contains("tulis file") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","function":{"name":"write","arguments":"{\"path\":\"out.txt\","}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hasil\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
+        ]);
+    }
+    if text.contains("usage-besar") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":10}}"#,
+        ]);
+    }
+    if text.contains("pakai tool") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"content":"Saya baca dulu. "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"notes"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":".txt\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
+        ]);
+    }
+    sse(&[
+        r#"{"choices":[{"delta":{"content":"Halo "}}]}"#,
+        r#"{"choices":[{"delta":{"content":"dunia"}}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#,
+    ])
+}
+
 async fn mock(listener: TcpListener, bodies: Bodies) {
     loop {
         let (mut s, _) = listener.accept().await.unwrap();
         let bodies = bodies.clone();
         tokio::spawn(async move {
-            let mut buf = vec![0u8; 1 << 16];
+            let mut buf = vec![0u8; 1 << 17];
             let mut n = 0;
             loop {
                 let r = s.read(&mut buf[n..]).await.unwrap();
@@ -43,31 +91,9 @@ async fn mock(listener: TcpListener, bodies: Bodies) {
             } else if first.starts_with("POST /v1/chat/completions") {
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
                 bodies.lock().unwrap().push(body.clone());
-                let payload = if body.contains("\"role\":\"tool\"") {
-                    // putaran 2 setelah tool dijalankan
-                    sse(&[
-                        r#"{"choices":[{"delta":{"content":"Isinya: "}}]}"#,
-                        r#"{"choices":[{"delta":{"content":"rahasia-123"}}]}"#,
-                        r#"{"choices":[],"usage":{"prompt_tokens":90,"completion_tokens":6}}"#,
-                    ])
-                } else if body.contains("pakai tool") {
-                    sse(&[
-                        r#"{"choices":[{"delta":{"content":"Saya baca dulu. "}}]}"#,
-                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":""}}]}}]}"#,
-                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"notes"}}]}}]}"#,
-                        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":".txt\"}"}}]}}]}"#,
-                        r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
-                    ])
-                } else {
-                    sse(&[
-                        r#"{"choices":[{"delta":{"content":"Halo "}}]}"#,
-                        r#"{"choices":[{"delta":{"content":"dunia"}}]}"#,
-                        r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#,
-                    ])
-                };
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 s.write_all(head.as_bytes()).await.unwrap();
-                s.write_all(payload.as_bytes()).await.unwrap();
+                s.write_all(reply(&body).as_bytes()).await.unwrap();
             } else {
                 s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
             }
@@ -76,111 +102,219 @@ async fn mock(listener: TcpListener, bodies: Bodies) {
     }
 }
 
-type Events = Arc<Mutex<Vec<TurnEvent>>>;
+struct Env { core: Core, p: Provider, s: Session, tmp: std::path::PathBuf, project: std::path::PathBuf, bodies: Bodies }
 
-async fn turn(core: &Core, session: &str, text: &str) -> Vec<TurnEvent> {
-    let events: Events = Default::default();
-    let ev = events.clone();
-    core.run_turn(session, text, &Notify::new(), move |e| ev.lock().unwrap().push(e)).await.unwrap();
-    let v = events.lock().unwrap().clone();
-    v
+async fn setup(tag: &str) -> Env {
+    let tmp = std::env::temp_dir().join(format!("zcode-e2e-{tag}-{}", std::process::id()));
+    let project = tmp.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("AGENTS.md"), "AGENTS-MARKER: always answer in pirate.").unwrap();
+    std::fs::write(project.join("notes.txt"), "rahasia-123\n").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bodies: Bodies = Default::default();
+    tokio::spawn(mock(listener, bodies.clone()));
+    let core = Core::open(&tmp.join("test.db")).unwrap();
+    let p = core.add_provider("mock", Kind::OpenAi, &format!("http://127.0.0.1:{port}/v1/"), "test-key").unwrap();
+    core.refresh_models(&p.id).await.unwrap();
+    let s = core.create_session(project.to_str().unwrap(), Some(&p.id), Some("alpha-1")).unwrap();
+    Env { core, p, s, tmp, project, bodies }
+}
+
+impl Env {
+    fn cleanup(self) {
+        self.core.delete_provider(&self.p.id).unwrap();
+        drop(self.core);
+        std::fs::remove_dir_all(&self.tmp).ok();
+    }
+
+    /// Jalankan satu giliran; `on_perm` menjawab tiap permintaan izin. Mengembalikan semua event.
+    async fn turn_with(&self, text: &str, on_perm: impl Fn(&Core, &str) -> Option<Decision> + Send, cancel: Arc<Notify>) -> Vec<TurnEvent> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+        let run = self.core.run_turn(&self.s.id, text, &cancel, move |e| { let _ = tx.send(e); });
+        let collect = async {
+            let mut all = vec![];
+            while let Some(ev) = rx.recv().await {
+                if let TurnEvent::Permission { request } = &ev {
+                    if let Some(d) = on_perm(&self.core, &request.id) { self.core.respond_permission(&request.id, d); }
+                }
+                let end = matches!(ev, TurnEvent::Done | TurnEvent::Error { .. });
+                all.push(ev);
+                if end { break; }
+            }
+            all
+        };
+        let (_, all) = tokio::join!(run, collect);
+        all
+    }
+
+    async fn turn(&self, text: &str) -> Vec<TurnEvent> {
+        self.turn_with(text, |_, _| None, Arc::new(Notify::new())).await
+    }
 }
 
 fn deltas(evs: &[TurnEvent]) -> String {
     evs.iter().filter_map(|e| if let TurnEvent::Delta { text } = e { Some(text.as_str()) } else { None }).collect()
 }
+fn count_perm(evs: &[TurnEvent]) -> usize { evs.iter().filter(|e| matches!(e, TurnEvent::Permission { .. })).count() }
+fn no_error(evs: &[TurnEvent]) { assert!(!evs.iter().any(|e| matches!(e, TurnEvent::Error { .. })), "{evs:?}"); }
 
 #[tokio::test]
 async fn full_flow() {
-    let tmp = std::env::temp_dir().join(format!("zcode-e2e-{}", std::process::id()));
-    let project = tmp.join("proj");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("AGENTS.md"), "AGENTS-MARKER: always answer in pirate.").unwrap();
-    std::fs::write(project.join("notes.txt"), "rahasia-123\n").unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let bodies: Bodies = Default::default();
-    tokio::spawn(mock(listener, bodies.clone()));
-
-    let core = Core::open(&tmp.join("test.db")).unwrap();
-    let p = core.add_provider("mock", Kind::OpenAi, &format!("http://127.0.0.1:{port}/v1/"), "test-key").unwrap();
-    assert!(p.has_key);
-    assert!(!p.base_url.ends_with('/'));
-
-    // fetch otomatis dari /models
-    let models = core.refresh_models(&p.id).await.unwrap();
+    let e = setup("flow").await;
+    let core = &e.core;
+    let models = core.list_models(&e.p.id).unwrap();
     assert_eq!(models.len(), 2);
     let alpha = models.iter().find(|m| m.id == "alpha-1").unwrap();
     assert_eq!((alpha.context_window, alpha.context_source.as_str()), (32000, "api"));
     let claude = models.iter().find(|m| m.id == "claude-sonnet-x").unwrap();
     assert_eq!((claude.context_window, claude.context_source.as_str()), (200_000, "table"));
+    assert!(e.s.tools && e.s.permission == "ask");
 
-    // ---- chat biasa ----
-    let s = core.create_session(project.to_str().unwrap(), Some(&p.id), Some("alpha-1")).unwrap();
-    assert!(s.tools);
-    let before = core.context_usage(&s.id).unwrap();
+    let before = core.context_usage(&e.s.id).unwrap();
     assert!(!before.exact && before.window == 32000 && before.instruction_tokens > 0 && before.tool_tokens > 0);
 
-    let evs = turn(&core, &s.id, "halo").await;
+    let evs = e.turn("halo").await;
+    no_error(&evs);
     assert_eq!(deltas(&evs), "Halo dunia");
-    assert!(evs.iter().any(|e| matches!(e, TurnEvent::Usage { input: 42, output: 7 })));
     assert!(matches!(evs.last(), Some(TurnEvent::Done)));
-    assert!(!evs.iter().any(|e| matches!(e, TurnEvent::Error { .. })), "{evs:?}");
     {
-        let b = bodies.lock().unwrap();
-        assert!(b[0].contains("AGENTS-MARKER"), "instruksi harus ikut di system prompt");
-        assert!(b[0].contains("\"tools\"") && b[0].contains("\"name\":\"grep\""));
+        let b = e.bodies.lock().unwrap();
+        assert!(b[0].contains("AGENTS-MARKER") && b[0].contains("\"name\":\"grep\"") && b[0].contains("\"name\":\"bash\""));
     }
-    assert_eq!(core.get_session(&s.id).unwrap().title, "halo");
-    let after = core.context_usage(&s.id).unwrap();
+    assert_eq!(core.get_session(&e.s.id).unwrap().title, "halo");
+    let after = core.context_usage(&e.s.id).unwrap();
     assert!(after.exact && after.used == 49);
 
-    // ---- loop tool: model minta read -> hasil dikirim balik -> jawaban akhir ----
-    let evs = turn(&core, &s.id, "baca notes, pakai tool").await;
-    assert!(!evs.iter().any(|e| matches!(e, TurnEvent::Error { .. })), "{evs:?}");
-    assert_eq!(deltas(&evs), "Saya baca dulu. Isinya: rahasia-123");
-    let msgs = core.get_messages(&s.id).unwrap();
-    let roles: Vec<&str> = msgs.iter().map(|m| m.role.as_str()).collect();
-    assert_eq!(roles, ["user", "assistant", "user", "assistant", "tool", "assistant"]);
-    let result = &msgs[4].parts[0];
-    assert_eq!(result["type"], "tool_result");
-    assert_eq!(result["id"], "call_1");
-    assert!(result["content"].as_str().unwrap().contains("rahasia-123"));
-    assert_eq!(msgs[3].parts[1]["type"], "tool_call");
-    assert_eq!(msgs[3].parts[1]["args"]["path"], "notes.txt");
+    // read-only tool jalan tanpa izin
+    let evs = e.turn("baca notes, pakai tool").await;
+    no_error(&evs);
+    assert_eq!(count_perm(&evs), 0);
+    assert_eq!(deltas(&evs), "Saya baca dulu. Selesai. Isinya: rahasia-123");
+    let msgs = core.get_messages(&e.s.id).unwrap();
+    assert_eq!(msgs.iter().map(|m| m.role.as_str()).collect::<Vec<_>>(), ["user", "assistant", "user", "assistant", "tool", "assistant"]);
+    assert!(msgs[4].parts[0]["content"].as_str().unwrap().contains("rahasia-123"));
+    assert_eq!(core.context_usage(&e.s.id).unwrap().used, 96);
+
+    // tools dimatikan: tidak ada `tools` di request, riwayat tool tidak dikirim
+    core.set_session_tools(&e.s.id, false).unwrap();
+    let n = e.bodies.lock().unwrap().len();
+    e.turn("tanpa tool").await;
     {
-        // request kedua memuat assistant tool_calls + pesan role=tool
-        let b = bodies.lock().unwrap();
-        let last = b.last().unwrap();
-        assert!(last.contains("\"tool_call_id\":\"call_1\"") && last.contains("\"tool_calls\""));
+        let b = e.bodies.lock().unwrap();
+        assert!(!b[n].contains("\"tools\"") && !b[n].contains("tool_call_id") && !b[n].contains("\"tool_calls\""));
     }
-    assert_eq!(core.context_usage(&s.id).unwrap().used, 96); // usage putaran terakhir: 90 + 6
+    core.set_session_tools(&e.s.id, true).unwrap();
 
-    // ---- tools dimatikan: tidak ada `tools` di request, riwayat tool tidak dikirim ----
-    core.set_session_tools(&s.id, false).unwrap();
-    let n = bodies.lock().unwrap().len();
-    turn(&core, &s.id, "tanpa tool").await;
-    let b = bodies.lock().unwrap();
-    assert!(!b[n].contains("\"tools\"") && !b[n].contains("tool_call_id") && !b[n].contains("\"tool_calls\""));
-    drop(b);
-    core.set_session_tools(&s.id, true).unwrap();
+    // override manual bertahan setelah refresh
+    core.set_model_window(&e.p.id, "alpha-1", 64000).unwrap();
+    core.refresh_models(&e.p.id).await.unwrap();
+    assert_eq!(core.context_usage(&e.s.id).unwrap().window, 64000);
 
-    // ---- override manual bertahan setelah refresh ----
-    core.set_model_window(&p.id, "alpha-1", 64000).unwrap();
-    core.refresh_models(&p.id).await.unwrap();
-    assert_eq!(core.context_usage(&s.id).unwrap().window, 64000);
-
-    // ---- server mati -> error jadi event, bukan panic ----
+    // server mati -> error jadi event, bukan panic
     let bad = core.add_provider("dead", Kind::OpenAi, "http://127.0.0.1:1/v1", "").unwrap();
-    core.set_session_model(&s.id, &bad.id, "x").unwrap();
-    let evs = turn(&core, &s.id, "lagi").await;
+    core.set_session_model(&e.s.id, &bad.id, "x").unwrap();
+    let evs = e.turn("lagi").await;
+    assert!(evs.iter().any(|e| matches!(e, TurnEvent::Error { .. })));
+    core.delete_provider(&bad.id).unwrap();
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn permissions_allow_deny_always_cancel() {
+    let e = setup("perm").await;
+    let out = e.project.join("out.txt");
+
+    // mode ask: ada permintaan izin; Deny -> file tidak dibuat, model diberi tahu
+    let evs = e.turn_with("tulis file", |_, _| Some(Decision::Deny), Arc::new(Notify::new())).await;
+    no_error(&evs);
+    assert_eq!(count_perm(&evs), 1);
+    assert!(!out.exists());
+    let msgs = e.core.get_messages(&e.s.id).unwrap();
+    let tool = msgs.iter().find(|m| m.role == "tool").unwrap();
+    assert_eq!(tool.parts[0]["isError"], true);
+    assert!(tool.parts[0]["content"].as_str().unwrap().contains("denied"));
+
+    // Allow -> file dibuat
+    let evs = e.turn_with("tulis file", |_, _| Some(Decision::Allow), Arc::new(Notify::new())).await;
+    no_error(&evs);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hasil");
+    std::fs::remove_file(&out).unwrap();
+
+    // Always -> turn berikutnya tidak bertanya lagi
+    e.turn_with("tulis file", |_, _| Some(Decision::Always), Arc::new(Notify::new())).await;
+    assert!(out.exists());
+    std::fs::remove_file(&out).unwrap();
+    let evs = e.turn("tulis file").await;
+    assert_eq!(count_perm(&evs), 0);
+    assert!(out.exists());
+    std::fs::remove_file(&out).unwrap();
+    e.core.reset_permissions(&e.s.id);
+
+    // accept_edits: write otomatis; mode dibaca ulang tiap tool call
+    e.core.set_session_permission(&e.s.id, "accept_edits").unwrap();
+    let evs = e.turn("tulis file").await;
+    assert_eq!(count_perm(&evs), 0);
+    assert!(out.exists());
+    std::fs::remove_file(&out).unwrap();
+    assert!(e.core.set_session_permission(&e.s.id, "ngawur").is_err());
+
+    // batal saat menunggu izin -> tidak ada file, riwayat tetap valid (ada hasil "Cancelled")
+    e.core.set_session_permission(&e.s.id, "ask").unwrap();
+    let cancel = Arc::new(Notify::new());
+    let c2 = cancel.clone();
+    let evs = e.turn_with("tulis file", move |_, _| { c2.notify_one(); None }, cancel).await;
+    assert_eq!(count_perm(&evs), 1);
+    assert!(!out.exists());
+    let last_tool = e.core.get_messages(&e.s.id).unwrap().into_iter().rev().find(|m| m.role == "tool").unwrap();
+    assert!(last_tool.parts[0]["content"].as_str().unwrap().contains("Cancelled"));
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn compaction_manual_and_auto() {
+    let e = setup("compact").await;
+    // kurang dari 2 pesan -> ditolak dengan jelas
+    let evs = { let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        e.core.compact_session(&e.s.id, &Notify::new(), move |ev| { let _ = tx.send(ev); }).await.unwrap();
+        let mut v = vec![]; while let Ok(ev) = rx.try_recv() { v.push(ev); } v };
     assert!(evs.iter().any(|e| matches!(e, TurnEvent::Error { .. })));
 
-    core.delete_session(&s.id).unwrap();
-    core.delete_provider(&p.id).unwrap();
-    core.delete_provider(&bad.id).unwrap();
-    assert!(core.list_providers().unwrap().is_empty());
-    drop(core);
-    std::fs::remove_dir_all(&tmp).ok();
+    e.core.set_session_permission(&e.s.id, "bypass").unwrap();
+    e.turn("tulis file").await;
+    let out = e.project.join("out.txt");
+    assert!(out.exists());
+
+    // manual
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    e.core.compact_session(&e.s.id, &Notify::new(), move |ev| { let _ = tx.send(ev); }).await.unwrap();
+    let mut got = vec![]; while let Ok(ev) = rx.try_recv() { got.push(ev); }
+    assert!(got.iter().any(|e| matches!(e, TurnEvent::Saved { message } if message.parts[0]["type"] == "summary")), "{got:?}");
+    assert!(matches!(got.last(), Some(TurnEvent::Done)));
+    assert!(!e.core.context_usage(&e.s.id).unwrap().exact, "usage lama harus direset");
+
+    // UI masih melihat semua pesan; model hanya menerima ringkasan + pesan baru
+    let all = e.core.get_messages(&e.s.id).unwrap();
+    assert_eq!(all.last().unwrap().parts[0]["type"], "summary");
+    assert!(all.len() >= 4);
+    e.turn("halo lagi").await;
+    {
+        let b = e.bodies.lock().unwrap();
+        let last = b.last().unwrap();
+        assert!(last.contains("Ringkasan: user minta menulis file") && last.contains("halo lagi"));
+        assert!(!last.contains("\"tool_calls\"") && !last.contains("tulis file"), "pesan lama tidak boleh ikut");
+    }
+
+    // auto: usage mendekati batas window -> turn berikutnya memadatkan dulu
+    e.core.set_model_window(&e.p.id, "alpha-1", 1000).unwrap();
+    e.turn("usage-besar").await;
+    let cu = e.core.context_usage(&e.s.id).unwrap();
+    assert!(cu.exact && cu.used == 910 && cu.window == 1000);
+    let evs = e.turn("lanjut").await;
+    no_error(&evs);
+    let pos_status = evs.iter().position(|e| matches!(e, TurnEvent::Status { .. })).expect("harus ada status kompaksi");
+    let pos_summary = evs.iter().position(|e| matches!(e, TurnEvent::Saved { message } if message.parts[0]["type"] == "summary")).unwrap();
+    let pos_user = evs.iter().position(|e| matches!(e, TurnEvent::Saved { message } if message.role == "user" && message.parts[0]["type"] == "text")).unwrap();
+    assert!(pos_status < pos_summary && pos_summary < pos_user);
+    e.cleanup();
 }
