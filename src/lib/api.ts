@@ -18,6 +18,7 @@ export const api = {
   deleteSession: (id: string) => invoke<void>('delete_session', { id }),
   setSessionModel: (id: string, providerId: string, model: string) =>
     invoke<void>('set_session_model', { id, providerId, model }),
+  setSessionTools: (id: string, enabled: boolean) => invoke<void>('set_session_tools', { id, enabled }),
   getMessages: (sessionId: string) => invoke<Message[]>('get_messages', { sessionId }),
   contextUsage: (sessionId: string) => invoke<ContextUsage>('context_usage', { sessionId }),
 

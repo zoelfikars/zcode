@@ -3,7 +3,8 @@
 use crate::context::{guess_window, DEFAULT_WINDOW};
 use crate::error::{Error, Result};
 use crate::types::*;
-use crate::{provider, secrets};
+use crate::provider::{self, ChatMessage, Part};
+use crate::secrets;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::Path;
@@ -53,6 +54,8 @@ impl Core {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
+        // Migrasi ringan: kolom `tools` ditambahkan belakangan. Error "duplicate column" diabaikan.
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN tools INTEGER NOT NULL DEFAULT 1", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
         Ok(Self { db: Mutex::new(conn), http })
     }
@@ -211,6 +214,7 @@ impl Core {
             model: model.map(Into::into),
             created_at: now,
             updated_at: now,
+            tools: true,
         })
     }
 
@@ -223,13 +227,14 @@ impl Core {
             model: r.get(4)?,
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
+            tools: r.get::<_, i64>(7)? != 0,
         })
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let c = self.conn();
         let mut s = c.prepare(
-            "SELECT id,title,folder,provider_id,model,created_at,updated_at FROM sessions ORDER BY updated_at DESC",
+            "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools FROM sessions ORDER BY updated_at DESC",
         )?;
         let rows = s.query_map([], Self::row_session)?.collect::<std::result::Result<_, _>>()?;
         Ok(rows)
@@ -238,7 +243,7 @@ impl Core {
     pub fn get_session(&self, id: &str) -> Result<Session> {
         self.conn()
             .query_row(
-                "SELECT id,title,folder,provider_id,model,created_at,updated_at FROM sessions WHERE id=?1",
+                "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools FROM sessions WHERE id=?1",
                 [id],
                 Self::row_session,
             )
@@ -268,8 +273,14 @@ impl Core {
         Ok(())
     }
 
+    pub fn set_session_tools(&self, id: &str, enabled: bool) -> Result<()> {
+        self.conn().execute("UPDATE sessions SET tools=?2 WHERE id=?1", params![id, enabled as i64])?;
+        Ok(())
+    }
+
     // ---------- messages ----------
 
+    /// Pesan untuk ditampilkan di UI.
     pub fn get_messages(&self, session_id: &str) -> Result<Vec<Message>> {
         let c = self.conn();
         let mut s = c.prepare("SELECT id,role,parts,created_at FROM messages WHERE session_id=?1 ORDER BY seq")?;
@@ -278,30 +289,107 @@ impl Core {
             .collect::<std::result::Result<_, _>>()?;
         Ok(rows
             .into_iter()
-            .map(|(id, role, parts, created_at)| Message { id, role, text: parts_to_text(&parts), created_at })
+            .map(|(id, role, parts, created_at)| {
+                let raw: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
+                let text = raw
+                    .iter()
+                    .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
+                    .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                    .collect::<String>();
+                Message { id, role, text, parts: raw, created_at }
+            })
             .collect())
     }
 
-    pub(crate) fn insert_message(&self, session_id: &str, role: &str, text: &str) -> Result<Message> {
+    /// Riwayat untuk dikirim ke model. Tool-call yang tidak punya hasil (mis. dibatalkan atau app crash)
+    /// diberi hasil sintetis supaya request tidak ditolak provider. Kalau tools dimatikan, bagian tool dibuang.
+    pub fn history(&self, session_id: &str, tools_on: bool) -> Result<Vec<ChatMessage>> {
+        let rows: Vec<(String, String)> = {
+            let c = self.conn();
+            let mut s = c.prepare("SELECT role,parts FROM messages WHERE session_id=?1 ORDER BY seq")?;
+            s.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?
+        };
+        let msgs = rows.into_iter().map(|(role, parts)| {
+            let raw: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
+            let parts = raw.into_iter().filter_map(|v| serde_json::from_value::<Part>(v).ok()).collect();
+            ChatMessage { role, parts }
+        });
+        if tools_on {
+            return Ok(repair_tool_pairs(msgs.collect()));
+        }
+        Ok(msgs
+            .filter(|m| m.role != "tool")
+            .map(|mut m| {
+                m.parts.retain(|p| matches!(p, Part::Text { .. }));
+                m
+            })
+            .filter(|m| !m.parts.is_empty())
+            .collect())
+    }
+
+    pub(crate) fn insert_message(&self, session_id: &str, role: &str, parts: &[Part]) -> Result<Message> {
         let (id, now) = (new_id(), now_ms());
-        let parts = serde_json::json!([{ "type": "text", "text": text }]).to_string();
+        let json = serde_json::to_string(parts)?;
         let c = self.conn();
         c.execute(
             "INSERT INTO messages(id,session_id,seq,role,parts,created_at)
              VALUES(?1,?2,(SELECT COALESCE(MAX(seq),0)+1 FROM messages WHERE session_id=?2),?3,?4,?5)",
-            params![id, session_id, role, parts, now],
+            params![id, session_id, role, json, now],
         )?;
         c.execute("UPDATE sessions SET updated_at=?2 WHERE id=?1", params![session_id, now])?;
-        Ok(Message { id, role: role.into(), text: text.into(), created_at: now })
+        let text = parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect();
+        let raw = parts.iter().filter_map(|p| serde_json::to_value(p).ok()).collect();
+        Ok(Message { id, role: role.into(), text, parts: raw, created_at: now })
     }
 }
 
-fn parts_to_text(parts: &str) -> String {
-    serde_json::from_str::<Vec<serde_json::Value>>(parts)
-        .unwrap_or_default()
-        .iter()
-        .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("text"))
-        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-        .collect::<Vec<_>>()
-        .join("")
+/// Pastikan setiap tool-call di pesan assistant punya tool_result tepat sesudahnya.
+pub(crate) fn repair_tool_pairs(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let mut out = Vec::with_capacity(history.len());
+    let mut it = history.into_iter().peekable();
+    while let Some(m) = it.next() {
+        let ids: Vec<String> = if m.role == "assistant" {
+            m.parts.iter().filter_map(|p| if let Part::ToolCall { id, .. } = p { Some(id.clone()) } else { None }).collect()
+        } else {
+            vec![]
+        };
+        out.push(m);
+        if ids.is_empty() {
+            continue;
+        }
+        let mut tool = if it.peek().is_some_and(|n| n.role == "tool") {
+            it.next().unwrap()
+        } else {
+            ChatMessage { role: "tool".into(), parts: vec![] }
+        };
+        for id in ids {
+            let has = tool.parts.iter().any(|p| matches!(p, Part::ToolResult { id: i, .. } if *i == id));
+            if !has {
+                tool.parts.push(Part::ToolResult { id, content: "Cancelled: no result was recorded.".into(), is_error: true });
+            }
+        }
+        out.push(tool);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn repair_adds_missing_results() {
+        let call = |id: &str| Part::ToolCall { id: id.into(), name: "read".into(), args: json!({}) };
+        let h = vec![
+            ChatMessage::text("user", "x"),
+            ChatMessage { role: "assistant".into(), parts: vec![call("a"), call("b")] },
+            ChatMessage { role: "tool".into(), parts: vec![Part::ToolResult { id: "a".into(), content: "ok".into(), is_error: false }] },
+            ChatMessage { role: "assistant".into(), parts: vec![call("c")] },
+        ];
+        let r = repair_tool_pairs(h);
+        assert_eq!(r.len(), 5);
+        assert_eq!(r[2].parts.len(), 2); // a asli + b sintetis
+        assert_eq!(r[4].role, "tool"); // c dibuatkan pesan tool baru
+    }
 }

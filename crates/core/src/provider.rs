@@ -1,14 +1,15 @@
-//! Bicara ke provider: fetch daftar model (`GET /models`) dan streaming chat (SSE).
+//! Bicara ke provider: fetch daftar model (`GET /models`) dan streaming chat (SSE) termasuk tool-call.
 //!
 //! Konvensi base URL:
 //! - openai    : base sudah termasuk `/v1`, contoh `http://localhost:20128/v1`
 //! - anthropic : base tanpa `/v1`, contoh `https://api.anthropic.com`
 
 use crate::error::{Error, Result};
+use crate::tools::ToolDef;
 use crate::types::Kind;
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -18,16 +19,56 @@ pub struct ModelInfo {
     pub context_window: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// Satu potongan isi pesan. Bentuk JSON-nya sama dengan yang disimpan di kolom `messages.parts`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+pub enum Part {
+    Text { text: String },
+    ToolCall { id: String, name: String, args: Value },
+    ToolResult {
+        id: String,
+        content: String,
+        #[serde(default)]
+        is_error: bool,
+    },
+}
+
+/// role: "user" | "assistant" | "tool"
+#[derive(Clone, Debug)]
 pub struct ChatMessage {
     pub role: String,
-    pub content: String,
+    pub parts: Vec<Part>,
+}
+
+impl ChatMessage {
+    pub fn text(role: &str, text: &str) -> Self {
+        Self { role: role.into(), parts: vec![Part::Text { text: text.into() }] }
+    }
+    pub fn joined_text(&self) -> String {
+        self.parts
+            .iter()
+            .filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Delta(String),
     Usage { input: u32, output: u32 },
+}
+
+#[derive(Debug, Default)]
+pub struct StreamResult {
+    pub calls: Vec<ToolCall>,
+    pub cancelled: bool,
 }
 
 fn auth(kind: Kind, req: RequestBuilder, key: &str) -> RequestBuilder {
@@ -52,6 +93,8 @@ async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
     let snippet: String = body.chars().take(500).collect();
     Err(Error::msg(format!("HTTP {status}: {snippet}")))
 }
+
+// ---------- models ----------
 
 pub async fn fetch_models(client: &Client, kind: Kind, base: &str, key: &str) -> Result<Vec<ModelInfo>> {
     let base = base.trim_end_matches('/');
@@ -89,21 +132,40 @@ pub fn parse_models(v: &Value) -> Vec<ModelInfo> {
     out
 }
 
-/// Parser SSE per-provider. Menyimpan state kecil antar event.
+// ---------- SSE parsing ----------
+
+#[derive(Default)]
+struct Partial {
+    index: u64,
+    id: String,
+    name: String,
+    args: String,
+}
+
+/// Parser SSE per-provider. Menyimpan state kecil antar event, termasuk tool-call yang dirakit bertahap.
 pub struct SseParser {
     kind: Kind,
     anthropic_input: u32,
+    partials: Vec<Partial>,
 }
 
 impl SseParser {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, anthropic_input: 0 }
+        Self { kind, anthropic_input: 0, partials: vec![] }
+    }
+
+    fn slot(&mut self, index: u64) -> &mut Partial {
+        if let Some(i) = self.partials.iter().position(|p| p.index == index) {
+            return &mut self.partials[i];
+        }
+        self.partials.push(Partial { index, ..Default::default() });
+        self.partials.last_mut().unwrap()
     }
 
     /// `data` = isi baris `data: ...`. Mengembalikan event; Err kalau provider kirim error.
     pub fn feed(&mut self, data: &str) -> Result<Vec<Event>> {
         let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(vec![]) };
-        if let Some(err) = v.get("error") {
+        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let m = err
                 .get("message")
                 .and_then(Value::as_str)
@@ -117,6 +179,26 @@ impl SseParser {
                 if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                     if !t.is_empty() {
                         out.push(Event::Delta(t.to_string()));
+                    }
+                }
+                if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
+                    for (pos, tc) in tcs.iter().enumerate() {
+                        let index = tc.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+                        let slot = self.slot(index);
+                        if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                            if slot.id.is_empty() {
+                                slot.id = id.to_string();
+                            }
+                        }
+                        // Sebagian gateway mengulang nama di tiap chunk; ambil sekali saja.
+                        if let Some(n) = tc.pointer("/function/name").and_then(Value::as_str) {
+                            if slot.name.is_empty() {
+                                slot.name = n.to_string();
+                            }
+                        }
+                        if let Some(a) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                            slot.args.push_str(a);
+                        }
                     }
                 }
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
@@ -134,9 +216,22 @@ impl SseParser {
                     self.anthropic_input =
                         g("input_tokens") + g("cache_read_input_tokens") + g("cache_creation_input_tokens");
                 }
+                Some("content_block_start") => {
+                    if v.pointer("/content_block/type").and_then(Value::as_str) == Some("tool_use") {
+                        let index = v.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        let id = v.pointer("/content_block/id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = v.pointer("/content_block/name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let slot = self.slot(index);
+                        slot.id = id;
+                        slot.name = name;
+                    }
+                }
                 Some("content_block_delta") => {
                     if let Some(t) = v.pointer("/delta/text").and_then(Value::as_str) {
                         out.push(Event::Delta(t.to_string()));
+                    } else if let Some(j) = v.pointer("/delta/partial_json").and_then(Value::as_str) {
+                        let index = v.get("index").and_then(Value::as_u64).unwrap_or(0);
+                        self.slot(index).args.push_str(j);
                     }
                 }
                 Some("message_delta") => {
@@ -148,9 +243,119 @@ impl SseParser {
         }
         Ok(out)
     }
+
+    /// Tool-call utuh setelah stream selesai. Argumen yang bukan JSON valid dikirim apa adanya
+    /// sebagai string, supaya tool bisa membalas error yang jelas ke model.
+    pub fn finish(&mut self) -> Vec<ToolCall> {
+        let mut ps = std::mem::take(&mut self.partials);
+        ps.sort_by_key(|p| p.index);
+        ps.into_iter()
+            .filter(|p| !p.name.is_empty())
+            .enumerate()
+            .map(|(n, p)| ToolCall {
+                id: if p.id.is_empty() { format!("call_{n}") } else { p.id },
+                name: p.name,
+                args: if p.args.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&p.args).unwrap_or(Value::String(p.args))
+                },
+            })
+            .collect()
+    }
 }
 
-/// Streaming chat. Berhenti normal (Ok) kalau `cancel` di-notify.
+// ---------- request building ----------
+
+fn args_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+pub fn openai_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len() + 1);
+    if !system.is_empty() {
+        out.push(json!({"role": "system", "content": system}));
+    }
+    for m in messages {
+        match m.role.as_str() {
+            "tool" => {
+                for p in &m.parts {
+                    if let Part::ToolResult { id, content, .. } = p {
+                        out.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+                    }
+                }
+            }
+            "assistant" => {
+                let calls: Vec<Value> = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::ToolCall { id, name, args } => Some(json!({
+                            "id": id, "type": "function",
+                            "function": {"name": name, "arguments": args_string(args)}
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                let text = m.joined_text();
+                let mut msg = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+                if !calls.is_empty() {
+                    msg["tool_calls"] = json!(calls);
+                }
+                out.push(msg);
+            }
+            role => out.push(json!({"role": role, "content": m.joined_text()})),
+        }
+    }
+    out
+}
+
+pub fn anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| match m.role.as_str() {
+            "tool" => json!({
+                "role": "user",
+                "content": m.parts.iter().filter_map(|p| match p {
+                    Part::ToolResult { id, content, is_error } =>
+                        Some(json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error})),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            }),
+            "assistant" => json!({
+                "role": "assistant",
+                "content": m.parts.iter().filter_map(|p| match p {
+                    Part::Text { text } if !text.is_empty() => Some(json!({"type": "text", "text": text})),
+                    Part::ToolCall { id, name, args } => Some(json!({
+                        "type": "tool_use", "id": id, "name": name,
+                        "input": if args.is_object() { args.clone() } else { json!({}) }
+                    })),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            }),
+            role => json!({"role": role, "content": m.joined_text()}),
+        })
+        .collect()
+}
+
+fn tools_json(kind: Kind, tools: &[ToolDef]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|t| match kind {
+            Kind::OpenAi => json!({
+                "type": "function",
+                "function": {"name": t.name, "description": t.description, "parameters": t.schema}
+            }),
+            Kind::Anthropic => json!({"name": t.name, "description": t.description, "input_schema": t.schema}),
+        })
+        .collect()
+}
+
+/// Streaming chat. Berhenti normal (`cancelled = true`) kalau `cancel` di-notify.
+#[allow(clippy::too_many_arguments)]
 pub async fn stream_chat(
     client: &Client,
     kind: Kind,
@@ -159,27 +364,21 @@ pub async fn stream_chat(
     model: &str,
     system: &str,
     messages: &[ChatMessage],
+    tools: &[ToolDef],
     cancel: &Notify,
     on: &mut (dyn FnMut(Event) + Send),
-) -> Result<()> {
+) -> Result<StreamResult> {
     let base = base.trim_end_matches('/');
-    let (url, body) = match kind {
-        Kind::OpenAi => {
-            let mut msgs = Vec::with_capacity(messages.len() + 1);
-            if !system.is_empty() {
-                msgs.push(json!({"role": "system", "content": system}));
-            }
-            msgs.extend(messages.iter().map(|m| json!({"role": m.role, "content": m.content})));
-            (
-                format!("{base}/chat/completions"),
-                json!({
-                    "model": model,
-                    "stream": true,
-                    "stream_options": {"include_usage": true},
-                    "messages": msgs,
-                }),
-            )
-        }
+    let (url, mut body) = match kind {
+        Kind::OpenAi => (
+            format!("{base}/chat/completions"),
+            json!({
+                "model": model,
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "messages": openai_messages(system, messages),
+            }),
+        ),
         Kind::Anthropic => (
             format!("{base}/v1/messages"),
             json!({
@@ -187,26 +386,29 @@ pub async fn stream_chat(
                 "max_tokens": 8192,
                 "stream": true,
                 "system": system,
-                "messages": messages,
+                "messages": anthropic_messages(messages),
             }),
         ),
     };
+    if !tools.is_empty() {
+        body["tools"] = json!(tools_json(kind, tools));
+    }
 
     let send = auth(kind, client.post(url), key).json(&body).send();
     let resp = tokio::select! {
         r = send => check(r?).await?,
-        _ = cancel.notified() => return Ok(()),
+        _ = cancel.notified() => return Ok(StreamResult { calls: vec![], cancelled: true }),
     };
 
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut parser = SseParser::new(kind);
-    loop {
+    'outer: loop {
         let chunk = tokio::select! {
             c = stream.next() => c,
-            _ = cancel.notified() => return Ok(()),
+            _ = cancel.notified() => return Ok(StreamResult { calls: vec![], cancelled: true }),
         };
-        let Some(chunk) = chunk else { return Ok(()) };
+        let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk?);
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -214,13 +416,14 @@ pub async fn stream_chat(
             let Some(data) = line.trim().strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
-                return Ok(());
+                break 'outer;
             }
             for ev in parser.feed(data)? {
                 on(ev);
             }
         }
     }
+    Ok(StreamResult { calls: parser.finish(), cancelled: false })
 }
 
 #[cfg(test)]
@@ -245,15 +448,78 @@ mod tests {
         let e = p.feed(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":3}}"#).unwrap();
         assert_eq!(e, vec![Event::Usage { input: 10, output: 3 }]);
         assert!(p.feed(r#"{"error":{"message":"boom"}}"#).is_err());
+        assert!(p.feed(r#"{"choices":[],"error":null}"#).is_ok());
     }
 
     #[test]
-    fn anthropic_stream() {
+    fn openai_tool_calls_assembled_across_chunks() {
+        let mut p = SseParser::new(Kind::OpenAi);
+        p.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read","arguments":""}}]}}]}"#).unwrap();
+        p.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}"#).unwrap();
+        p.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}},{"index":1,"id":"c2","function":{"name":"glob","arguments":"{\"pattern\":\"*\"}"}}]}}]}"#).unwrap();
+        let calls = p.finish();
+        assert_eq!(calls.len(), 2);
+        assert_eq!((calls[0].id.as_str(), calls[0].name.as_str(), &calls[0].args), ("c1", "read", &json!({"path": "a.rs"})));
+        assert_eq!(calls[1].name, "glob");
+    }
+
+    #[test]
+    fn bad_tool_args_survive_as_string() {
+        let mut p = SseParser::new(Kind::OpenAi);
+        p.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"x","function":{"name":"read","arguments":"{oops"}}]}}]}"#).unwrap();
+        assert_eq!(p.finish()[0].args, Value::String("{oops".into()));
+    }
+
+    #[test]
+    fn anthropic_stream_with_tool_use() {
         let mut p = SseParser::new(Kind::Anthropic);
         p.feed(r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"cache_read_input_tokens":3}}}"#).unwrap();
-        let e = p.feed(r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"x"}}"#).unwrap();
+        let e = p.feed(r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}"#).unwrap();
         assert_eq!(e, vec![Event::Delta("x".into())]);
+        p.feed(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu1","name":"grep"}}"#).unwrap();
+        p.feed(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"pattern\":"}}"#).unwrap();
+        p.feed(r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"fn\"}"}}"#).unwrap();
         let e = p.feed(r#"{"type":"message_delta","usage":{"output_tokens":5}}"#).unwrap();
         assert_eq!(e, vec![Event::Usage { input: 10, output: 5 }]);
+        let calls = p.finish();
+        assert_eq!(calls, vec![ToolCall { id: "tu1".into(), name: "grep".into(), args: json!({"pattern": "fn"}) }]);
+    }
+
+    fn convo() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text("user", "cari"),
+            ChatMessage {
+                role: "assistant".into(),
+                parts: vec![
+                    Part::Text { text: "oke".into() },
+                    Part::ToolCall { id: "c1".into(), name: "grep".into(), args: json!({"pattern": "x"}) },
+                ],
+            },
+            ChatMessage { role: "tool".into(), parts: vec![Part::ToolResult { id: "c1".into(), content: "a:1".into(), is_error: false }] },
+        ]
+    }
+
+    #[test]
+    fn openai_message_shapes() {
+        let m = openai_messages("sys", &convo());
+        assert_eq!(m[0]["role"], "system");
+        assert_eq!(m[2]["tool_calls"][0]["function"]["arguments"], "{\"pattern\":\"x\"}");
+        assert_eq!(m[3], json!({"role": "tool", "tool_call_id": "c1", "content": "a:1"}));
+    }
+
+    #[test]
+    fn anthropic_message_shapes() {
+        let m = anthropic_messages(&convo());
+        assert_eq!(m[1]["content"][1]["type"], "tool_use");
+        assert_eq!(m[2]["role"], "user");
+        assert_eq!(m[2]["content"][0]["tool_use_id"], "c1");
+    }
+
+    #[test]
+    fn part_json_is_backward_compatible() {
+        let p: Part = serde_json::from_str(r#"{"type":"text","text":"lama"}"#).unwrap();
+        assert_eq!(p, Part::Text { text: "lama".into() });
+        let r = serde_json::to_value(Part::ToolResult { id: "i".into(), content: "c".into(), is_error: true }).unwrap();
+        assert_eq!(r, json!({"type": "tool_result", "id": "i", "content": "c", "isError": true}));
     }
 }

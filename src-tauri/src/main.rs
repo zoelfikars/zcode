@@ -83,6 +83,11 @@ fn set_session_model(s: State<'_, AppState>, id: String, provider_id: String, mo
 }
 
 #[tauri::command]
+fn set_session_tools(s: State<'_, AppState>, id: String, enabled: bool) -> Res<()> {
+    s.core.set_session_tools(&id, enabled)
+}
+
+#[tauri::command]
 fn get_messages(s: State<'_, AppState>, session_id: String) -> Res<Vec<Message>> {
     s.core.get_messages(&session_id)
 }
@@ -148,6 +153,7 @@ fn main() {
             rename_session,
             delete_session,
             set_session_model,
+            set_session_tools,
             get_messages,
             context_usage,
             send_message,

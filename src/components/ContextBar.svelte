@@ -31,6 +31,7 @@
         {#each ctx.instructions as f}
           <div class="row sub" title={f.path}><span>{f.scope} · {f.path.split(/[\\/]/).slice(-2).join('/')}</span><b>~{fmt(f.tokens)}</b></div>
         {/each}
+        {#if ctx.toolTokens}<div class="row"><span>Tool definitions</span><b>~{fmt(ctx.toolTokens)}</b></div>{/if}
         <div class="row"><span>Messages</span><b>~{fmt(ctx.messageTokens)}</b></div>
         <div class="row total"><span>{ctx.exact ? 'Used (from API usage)' : 'Used (estimate)'}</span><b>{fmt(ctx.used)}</b></div>
         <div class="row"><span>Free</span><b>{fmt(Math.max(0, ctx.window - ctx.used))}</b></div>

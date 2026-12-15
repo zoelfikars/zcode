@@ -1,9 +1,11 @@
 <script lang="ts">
   import { tick } from 'svelte';
   import { store } from '../lib/store.svelte';
+  import type { Part } from '../lib/types';
   import ContextBar from './ContextBar.svelte';
   import Markdown from './Markdown.svelte';
   import ModelPicker from './ModelPicker.svelte';
+  import ToolCard from './ToolCard.svelte';
 
   let input = $state('');
   let scroller: HTMLDivElement | undefined = $state();
@@ -12,6 +14,14 @@
 
   const a = $derived(store.active);
   const ready = $derived(!!(a?.providerId && a?.model));
+
+  // tool_call.id -> tool_result, diambil dari pesan role "tool"
+  const results = $derived.by(() => {
+    const m: Record<string, Extract<Part, { type: 'tool_result' }>> = {};
+    for (const msg of store.messages)
+      if (msg.role === 'tool') for (const p of msg.parts) if (p.type === 'tool_result') m[p.id] = p;
+    return m;
+  });
 
   function onScroll() {
     if (!scroller) return;
@@ -49,6 +59,9 @@
   <section class="chat">
     <header class="top">
       <div class="where trunc" title={a.folder}>📁 {a.folder}</div>
+      <label class="tg" title="Let the model read files in this folder (read, glob, grep)">
+        <input type="checkbox" checked={a.tools} onchange={(e) => store.setTools(e.currentTarget.checked)} /> Tools
+      </label>
       <ModelPicker />
       <ContextBar />
     </header>
@@ -56,13 +69,19 @@
     <div class="msgs" bind:this={scroller} onscroll={onScroll}>
       <div class="col">
         {#each store.messages as m (m.id)}
-          <div class="msg {m.role}">
-            {#if m.role === 'user'}
-              <div class="bubble">{m.text}</div>
-            {:else}
-              <Markdown text={m.text} />
-            {/if}
-          </div>
+          {#if m.role === 'user'}
+            <div class="msg user"><div class="bubble">{m.text}</div></div>
+          {:else if m.role === 'assistant'}
+            <div class="msg assistant">
+              {#each m.parts as p}
+                {#if p.type === 'text'}
+                  <Markdown text={p.text} />
+                {:else if p.type === 'tool_call'}
+                  <ToolCard call={p} result={results[p.id]} pending={store.busy} />
+                {/if}
+              {/each}
+            </div>
+          {/if}
         {/each}
         {#if store.busy}
           <div class="msg assistant">

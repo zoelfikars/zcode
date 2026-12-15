@@ -53,6 +53,7 @@ pub struct Session {
     pub model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub tools: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,6 +62,8 @@ pub struct Message {
     pub id: String,
     pub role: String,
     pub text: String,
+    /// Isi lengkap: text, tool_call, tool_result (bentuk JSON sama dengan yang tersimpan).
+    pub parts: Vec<serde_json::Value>,
     pub created_at: i64,
 }
 
@@ -90,6 +93,7 @@ pub struct ContextUsage {
     pub exact: bool,
     pub system_tokens: u32,
     pub instruction_tokens: u32,
+    pub tool_tokens: u32,
     pub message_tokens: u32,
     pub instructions: Vec<InstructionInfo>,
 }

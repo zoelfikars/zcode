@@ -160,6 +160,18 @@ class Store {
     }
   }
 
+  async setTools(enabled: boolean) {
+    const id = this.activeId;
+    if (!id) return;
+    try {
+      await api.setSessionTools(id, enabled);
+      await this.reloadSessions();
+      await this.refreshCtx();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   async setWindow(window: number) {
     const a = this.active;
     if (!a?.providerId || !a.model) return;
@@ -179,7 +191,11 @@ class Store {
     this.error = '';
     this.running[id] = '';
     const onEvent = (e: TurnEvent) => {
-      if (e.type === 'userMessage' && this.activeId === id) this.messages.push(e.message);
+      if (e.type === 'saved') {
+        if (this.activeId === id) this.messages.push(e.message);
+        // pesan assistant sudah tersimpan: teks yang sedang mengalir sudah masuk ke dalamnya
+        if (e.message.role === 'assistant') this.running[id] = '';
+      }
       else if (e.type === 'delta') this.running[id] = (this.running[id] ?? '') + e.text;
       else if (e.type === 'error') this.error = e.message;
     };

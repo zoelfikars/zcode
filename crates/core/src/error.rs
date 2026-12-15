@@ -8,6 +8,8 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("keyring: {0}")]
     Keyring(#[from] keyring::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]

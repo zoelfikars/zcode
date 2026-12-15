@@ -8,6 +8,7 @@ pub mod error;
 pub mod instructions;
 pub mod provider;
 pub mod secrets;
+pub mod tools;
 pub mod types;
 
 pub use db::Core;
