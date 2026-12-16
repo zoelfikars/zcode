@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -41,6 +41,9 @@ export const api = {
   rewindPreview: (sessionId: string, messageId: string) => invoke<RewindPreview>('rewind_preview', { sessionId, messageId }),
   rewind: (sessionId: string, messageId: string, restoreFiles: boolean) =>
     invoke<void>('rewind', { sessionId, messageId, restoreFiles }),
+  listCommands: (folder: string | null) => invoke<CustomCommand[]>('list_commands', { folder }),
+  createCommand: (folder: string | null, scope: 'global' | 'project', name: string, description: string, body: string) =>
+    invoke<string>('create_command', { folder, scope, name, description, body }),
   listTools: () => invoke<ToolInfo[]>('list_tools'),
   getSetting: (key: string) => invoke<string | null>('get_setting', { key }),
   setSetting: (key: string, value: string) => invoke<void>('set_setting', { key, value }),

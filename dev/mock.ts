@@ -172,6 +172,10 @@ const handlers: Record<string, (a: Any) => Any> = {
     const list = messages[a.sessionId];
     list.splice(list.findIndex((m) => m.id === a.messageId));
   },
+  create_command: (a) => `${a.folder ?? 'C:\\Users\\dev'}\\.zcode\\commands\\${a.name}.md`,
+  list_commands: (a) => [
+    { name: 'review', description: 'Review perubahan yang belum di-commit', body: 'Review perubahan yang belum di-commit. Fokus: $ARGUMENTS', scope: a.folder ? 'project' : 'global', path: 'C:\\Users\\dev\\Projects\\zcode\\.zcode\\commands\\review.md' },
+  ],
   list_tools: () => [
     { name: 'read', description: 'Read a text file from the project.', needsPermission: false, params: ['path', 'offset', 'limit'] },
     { name: 'edit', description: 'Replace text in a file.', needsPermission: true, params: ['path', 'old_string', 'new_string', 'replace_all'] },

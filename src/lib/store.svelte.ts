@@ -39,6 +39,8 @@ class Store {
   status = $state<Record<string, string>>({});
   /** folder -> daftar file project (untuk @tag) */
   files = $state.raw<Record<string, string[]>>({}); // raw: daftar bisa puluhan ribu item, jangan dibungkus proxy
+  /** Dialog command: panduan atau form buat baru. */
+  commandsDialog = $state<'guide' | 'create' | null>(null);
   /** sessionId -> penalaran respons yang sedang mengalir */
   thinking = $state<Record<string, string>>({});
   /** sessionId -> draft pesan yang belum dikirim */

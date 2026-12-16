@@ -3,6 +3,7 @@
   import Chat from './components/Chat.svelte';
   import FolderPrompt from './components/FolderPrompt.svelte';
   import Panel from './components/Panel.svelte';
+  import CommandsDialog from './components/CommandsDialog.svelte';
   import RewindDialog from './components/RewindDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -34,3 +35,4 @@
 {#if store.showSettings}<SettingsDialog />{/if}
 {#if store.folderPrompt}<FolderPrompt />{/if}
 <RewindDialog />
+{#if store.commandsDialog}<CommandsDialog />{/if}
