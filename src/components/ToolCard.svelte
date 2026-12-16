@@ -14,12 +14,20 @@
   }: { call: Call; result?: Result; pending?: boolean; awaiting?: boolean; grouped?: boolean } = $props();
 
   const MAX = 6000;
-  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', bash: 'Run', task: 'Subagent', skill: 'Skill' };
-  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', bash: 'terminal', task: 'search', skill: 'file' };
+  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', bash: 'Run', task: 'Subagent', skill: 'Skill', browser_open: 'Open page', browser_screenshot: 'Screenshot', browser_click: 'Click', browser_type: 'Type', browser_scroll: 'Scroll', terminal_read: 'Read terminal', web_search: 'Search web', web_fetch: 'Fetch page', ask_user: 'Question' };
+  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', bash: 'terminal', task: 'search', skill: 'file', web_search: 'globe', web_fetch: 'globe', ask_user: 'chat' };
 
   const a = $derived((typeof call.args === 'object' && call.args ? call.args : {}) as Record<string, any>);
   const summary = $derived.by(() => {
     switch (call.name) {
+      case 'ask_user': return String(a.questions?.[0]?.question ?? '');
+      case 'web_search': return String(a.query ?? '');
+      case 'web_fetch':
+      case 'browser_open': return String(a.url ?? '');
+      case 'browser_click': return `${a.x}, ${a.y}`;
+      case 'browser_type': return String(a.text ?? '');
+      case 'browser_scroll': return `${a.pixels} px`;
+      case 'terminal_read': return a.terminal ? `Terminal ${a.terminal}` : '';
       case 'bash': return String(a.command ?? '').split('\n')[0];
       case 'grep': return `${a.pattern ?? ''}${a.path ? ` in ${a.path}` : ''}`;
       case 'glob': return String(a.pattern ?? '');

@@ -6,6 +6,8 @@
   import CommandsDialog from './components/CommandsDialog.svelte';
   import SkillsDialog from './components/SkillsDialog.svelte';
   import { savePasted, saveTexts } from './lib/drafts';
+  import { browser } from './lib/browser.svelte';
+  import { shortcuts } from './lib/shortcuts.svelte';
   import RewindDialog from './components/RewindDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -13,6 +15,8 @@
   import { store } from './lib/store.svelte';
 
   onMount(() => store.init());
+
+  browser.listen();
 
   // Draft disimpan begitu berubah, supaya selamat walau aplikasi ditutup.
   $effect(() => saveTexts(store.inputs));
@@ -23,6 +27,7 @@
 </script>
 
 <svelte:window
+  onkeydowncapture={(e) => shortcuts.handle(e)}
   ondragover={(e) => e.dataTransfer?.types.includes('Files') && e.preventDefault()}
   ondrop={(e) => e.dataTransfer?.types.includes('Files') && e.preventDefault()} />
 

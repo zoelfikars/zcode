@@ -4,6 +4,10 @@ use std::path::Path;
 
 /// Nama branch aktif untuk `folder` (naik ke atas sampai ketemu `.git`). Detached HEAD -> 7 karakter hash.
 pub fn branch(folder: &Path) -> Option<String> {
+    if let Some(r) = crate::tools::remote(folder) {
+        let script = format!("cd {} && git rev-parse --abbrev-ref HEAD", crate::ssh::quote(&r.path));
+        return r.run(&script, None).ok().map(|o| String::from_utf8_lossy(&o).trim().to_string()).filter(|b| !b.is_empty());
+    }
     for dir in folder.ancestors() {
         let dot_git = dir.join(".git");
         let git_dir = if dot_git.is_dir() {

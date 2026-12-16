@@ -384,6 +384,30 @@ fn args_string(v: &Value) -> String {
     }
 }
 
+fn openai_images(parts: &[Part]) -> Vec<Value> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Image { media_type, data, .. } => Some(json!({
+                "type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
+fn anthropic_images(parts: &[Part]) -> Vec<Value> {
+    parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Image { media_type, data, .. } => Some(json!({
+                "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn openai_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
     let mut out = Vec::with_capacity(messages.len() + 1);
     if !system.is_empty() {
@@ -396,6 +420,13 @@ pub fn openai_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
                     if let Part::ToolResult { id, content, .. } = p {
                         out.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
                     }
+                }
+                // Pesan "tool" hanya boleh teks, jadi gambarnya menyusul sebagai pesan user.
+                let images = openai_images(&m.parts);
+                if !images.is_empty() {
+                    let text = vec![json!({"type": "text", "text": "Images returned by the tools above:"})];
+                    let content = [text, images].concat();
+                    out.push(json!({"role": "user", "content": content}));
                 }
             }
             "assistant" => {
@@ -418,16 +449,7 @@ pub fn openai_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
                 out.push(msg);
             }
             role => {
-                let images: Vec<Value> = m
-                    .parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Image { media_type, data, .. } => Some(json!({
-                            "type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}
-                        })),
-                        _ => None,
-                    })
-                    .collect();
+                let images = openai_images(&m.parts);
                 // Tanpa gambar, `content` tetap string biasa (sebagian gateway hanya menerima itu).
                 let content = if images.is_empty() {
                     json!(m.joined_text())
@@ -452,7 +474,7 @@ pub fn anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
                     Part::ToolResult { id, content, is_error } =>
                         Some(json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error})),
                     _ => None,
-                }).collect::<Vec<_>>()
+                }).chain(anthropic_images(&m.parts)).collect::<Vec<_>>()
             }),
             "assistant" => json!({
                 "role": "assistant",
@@ -466,16 +488,7 @@ pub fn anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
                 }).collect::<Vec<_>>()
             }),
             role => {
-                let images: Vec<Value> = m
-                    .parts
-                    .iter()
-                    .filter_map(|p| match p {
-                        Part::Image { media_type, data, .. } => Some(json!({
-                            "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}
-                        })),
-                        _ => None,
-                    })
-                    .collect();
+                let images = anthropic_images(&m.parts);
                 if images.is_empty() {
                     json!({"role": role, "content": m.joined_text()})
                 } else {

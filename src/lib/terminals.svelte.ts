@@ -102,6 +102,22 @@ export class TermState {
     }
   }
 
+  /** Teks yang tampil (termasuk scrollback), baris yang terlipat digabung lagi. */
+  text(lines: number): string {
+    const b = this.xterm?.buffer.active;
+    if (!b) return '';
+    const out: string[] = [];
+    for (let i = 0; i < b.length; i++) {
+      const line = b.getLine(i);
+      if (!line) continue;
+      const s = line.translateToString(true);
+      if (line.isWrapped && out.length) out[out.length - 1] += s;
+      else out.push(s);
+    }
+    while (out.length && !out[out.length - 1]) out.pop();
+    return out.slice(-lines).join('\n');
+  }
+
   dispose() {
     api.termClose(this.id).catch(() => {});
     this.xterm?.dispose();
@@ -155,4 +171,14 @@ export function terminalGroup(sessionId: string, folder: string): TermGroup {
 export function closeSessionTerminals(sessionId: string) {
   groups.get(sessionId)?.disposeAll();
   groups.delete(sessionId);
+}
+
+/** Untuk tool `terminal_read`: isi salah satu terminal sesi. */
+export function readTerminal(sessionId: string, num: number | null, lines: number): string {
+  const g = groups.get(sessionId);
+  if (!g?.list.length) return 'No terminal is open in this session. Ask the user to open one in the Terminal panel.';
+  const open = g.list.map((t) => t.num).join(', ');
+  const t = num == null ? g.active : g.list.find((t) => t.num === num);
+  if (!t) return `There is no terminal ${num}. Open terminals: ${open}.`;
+  return `Terminal ${t.num}${t.alive ? '' : ' (process exited)'}; open terminals: ${open}.\n\n${t.text(lines) || '(no output yet)'}`;
 }

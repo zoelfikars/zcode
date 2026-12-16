@@ -4,7 +4,7 @@ export interface DirEntry { name: string; path: string; dir: boolean }
 export type TermEvent =
   | { type: 'output'; data: string }
   | { type: 'exit'; code: number };
-export interface Change { path: string; oldPath: string | null; status: string; staged: boolean }
+export interface Change { path: string; oldPath: string | null; status: string; staged: boolean; unstaged: boolean; work: string }
 export interface Commit { hash: string; parents: string[]; author: string; time: number; refs: string[]; subject: string }
 export interface RewindPreview { files: { path: string; action: 'restore' | 'delete'; changedSince: boolean }[]; commands: number }
 export interface CustomCommand { name: string; description: string; body: string; scope: 'global' | 'project'; path: string }
@@ -38,6 +38,7 @@ export interface ContextUsage {
   instructions: InstructionInfo[];
 }
 
+export type Decision = 'allow' | 'always' | 'deny' | { answer: string };
 export interface PermissionRequest { id: string; toolCallId: string; tool: string; args: Record<string, unknown> | string }
 
 export type TurnEvent =
@@ -49,3 +50,19 @@ export type TurnEvent =
   | { type: 'status'; text: string }
   | { type: 'done' }
   | { type: 'error'; message: string };
+
+export interface GitInfo {
+  branch: string;
+  branches: string[];
+  upstream: boolean;
+  ahead: number;
+  behind: number;
+  stashes: number;
+}
+
+export type GitOp =
+  | { type: 'stage' | 'unstage'; paths: string[] }
+  | { type: 'discard'; tracked: string[]; untracked: string[] }
+  | { type: 'commit'; message: string; amend: boolean; all: boolean }
+  | { type: 'switch' | 'create'; branch: string }
+  | { type: 'fetch' | 'pull' | 'push' | 'stash' | 'stashPop' };

@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
@@ -75,8 +77,56 @@ fn create_session(
 }
 
 #[tauri::command]
-fn set_session_folder(s: State<'_, AppState>, id: String, folder: String) -> Res<()> {
-    s.core.set_session_folder(&id, &folder)
+async fn set_session_folder(s: State<'_, AppState>, id: String, folder: String) -> Res<()> {
+    let core = s.core.clone(); // folder SSH diuji lewat jaringan, jangan di thread UI
+    blocking(move || core.set_session_folder(&id, &folder)).await
+}
+
+fn remote(host: &str) -> Res<zcode_core::ssh::Remote> {
+    zcode_core::ssh::Remote::parse(&format!("ssh://{host}/")).ok_or_else(|| Error::msg("alamat SSH tidak valid"))
+}
+
+/// Login ke server; hasilnya folder awal (home) untuk memilih project.
+#[tauri::command]
+async fn ssh_connect(host: String, password: String, remember: bool) -> Res<String> {
+    blocking(move || {
+        let r = remote(&host)?;
+        if !password.is_empty() {
+            r.set_password(&password, remember)?;
+        }
+        match r.run("pwd -P", None) {
+            Ok(home) => Ok(String::from_utf8_lossy(&home).trim().to_string()),
+            Err(e) => {
+                if !password.is_empty() {
+                    r.forget_password()?; // jangan simpan password yang ternyata salah
+                }
+                Err(e)
+            }
+        }
+    })
+    .await
+}
+
+/// Nama folder di dalam `path` di server.
+#[tauri::command]
+async fn ssh_dirs(host: String, path: String) -> Res<Vec<String>> {
+    blocking(move || {
+        let zcode_core::ssh::Read::Dir(names) = remote(&host)?.read(&path, 0)? else { return Err(Error::msg("bukan folder")) };
+        let mut dirs: Vec<String> = names.iter().filter_map(|n| n.strip_suffix('/')).map(str::to_string).collect();
+        dirs.sort_by_key(|n| n.to_lowercase());
+        Ok(dirs)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn ssh_needs_password(folder: String) -> Res<bool> {
+    blocking(move || Ok(zcode_core::ssh::Remote::parse(&folder).is_some_and(|r| r.needs_password()))).await
+}
+
+#[tauri::command]
+async fn ssh_disconnect(host: String) -> Res<()> {
+    blocking(move || remote(&host)?.disconnect()).await
 }
 
 #[tauri::command]
@@ -106,7 +156,7 @@ fn create_command(
     description: String,
     body: String,
 ) -> Res<String> {
-    let folder = folder.filter(|f| !f.trim().is_empty());
+    let folder = folder.filter(|f| !f.trim().is_empty() && !f.starts_with("ssh://"));
     zcode_core::custom::create(folder.as_deref().map(std::path::Path::new), &scope, &name, &description, &body)
 }
 
@@ -152,7 +202,7 @@ fn list_skills(folder: Option<String>) -> Vec<zcode_core::skills::Skill> {
 
 #[tauri::command]
 fn create_skill(folder: Option<String>, scope: String, name: String, description: String, body: String) -> Res<String> {
-    let folder = folder.filter(|f| !f.trim().is_empty());
+    let folder = folder.filter(|f| !f.trim().is_empty() && !f.starts_with("ssh://"));
     zcode_core::skills::create(folder.as_deref().map(std::path::Path::new), &scope, &name, &description, &body)
 }
 
@@ -219,8 +269,8 @@ async fn compact_session(s: State<'_, AppState>, session_id: String, on_event: C
 }
 
 #[tauri::command]
-fn respond_permission(s: State<'_, AppState>, request_id: String, decision: String) -> Res<()> {
-    let d: Decision = serde_json::from_value(serde_json::Value::String(decision))?;
+fn respond_permission(s: State<'_, AppState>, request_id: String, decision: serde_json::Value) -> Res<()> {
+    let d: Decision = serde_json::from_value(decision)?;
     s.core.respond_permission(&request_id, d);
     Ok(())
 }
@@ -236,8 +286,8 @@ fn set_session_permission(s: State<'_, AppState>, id: String, mode: String) -> R
 }
 
 #[tauri::command]
-fn git_branch(folder: String) -> Option<String> {
-    zcode_core::git::branch(std::path::Path::new(&folder))
+async fn git_branch(folder: String) -> Res<Option<String>> {
+    blocking(move || Ok(zcode_core::git::branch(std::path::Path::new(&folder)))).await
 }
 
 #[tauri::command]
@@ -270,8 +320,28 @@ async fn list_dir(folder: String, path: String) -> Res<Vec<Entry>> {
 }
 
 #[tauri::command]
-async fn preview_file(folder: String, path: String) -> Res<String> {
-    zcode_core::tools::read_attachment(std::path::Path::new(&folder), &path).map(|(_, content)| content)
+async fn read_file(folder: String, path: String) -> Res<String> {
+    blocking(move || zcode_core::workspace::read_file(folder.as_ref(), &path)).await
+}
+
+#[tauri::command]
+async fn write_file(folder: String, path: String, content: String, expected: Option<String>) -> Res<()> {
+    blocking(move || zcode_core::workspace::write_file(folder.as_ref(), &path, &content, expected.as_deref())).await
+}
+
+#[tauri::command]
+async fn create_path(folder: String, path: String, dir: bool) -> Res<()> {
+    blocking(move || zcode_core::workspace::create(folder.as_ref(), &path, dir)).await
+}
+
+#[tauri::command]
+async fn rename_path(folder: String, from: String, to: String) -> Res<()> {
+    blocking(move || zcode_core::workspace::rename(folder.as_ref(), &from, &to)).await
+}
+
+#[tauri::command]
+async fn delete_path(folder: String, path: String) -> Res<()> {
+    blocking(move || zcode_core::workspace::delete(folder.as_ref(), &path)).await
 }
 
 #[tauri::command]
@@ -324,8 +394,23 @@ async fn git_status(folder: String) -> Res<Vec<Change>> {
 }
 
 #[tauri::command]
-async fn git_diff(folder: String, path: String, old_path: Option<String>, untracked: bool) -> Res<String> {
-    blocking(move || gitview::diff(folder.as_ref(), &path, old_path.as_deref(), untracked)).await
+async fn git_diff(folder: String, path: String, old_path: Option<String>, untracked: bool, staged: bool) -> Res<String> {
+    blocking(move || gitview::diff(folder.as_ref(), &path, old_path.as_deref(), untracked, staged)).await
+}
+
+#[tauri::command]
+async fn git_info(folder: String) -> Res<gitview::Info> {
+    blocking(move || gitview::info(folder.as_ref())).await
+}
+
+#[tauri::command]
+async fn git_op(folder: String, op: gitview::Op) -> Res<()> {
+    blocking(move || gitview::run(folder.as_ref(), op)).await
+}
+
+#[tauri::command]
+async fn git_commit_message(s: State<'_, AppState>, id: String) -> Res<String> {
+    s.core.clone().commit_message(&id).await
 }
 
 #[tauri::command]
@@ -341,6 +426,14 @@ async fn git_show(folder: String, hash: String) -> Res<String> {
 // ---------- edit pesan ----------
 
 #[tauri::command]
+fn clear_session(s: State<'_, AppState>, session_id: String) -> Res<()> {
+    begin(&s, &session_id)?;
+    let res = s.core.clear_session(&session_id);
+    end(&s, &session_id);
+    res
+}
+
+#[tauri::command]
 fn rewind_preview(s: State<'_, AppState>, session_id: String, message_id: String) -> Res<RewindPreview> {
     s.core.rewind_preview(&session_id, &message_id)
 }
@@ -354,17 +447,36 @@ fn rewind(s: State<'_, AppState>, session_id: String, message_id: String, restor
     res
 }
 
+/// Halaman di panel browser juga punya jembatan IPC; hanya UI utama yang boleh memakainya.
+fn guard(inner: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync {
+    move |invoke| {
+        if invoke.message.webview_ref().label() != "main" {
+            invoke.resolver.reject("not allowed");
+            return true;
+        }
+        inner(invoke)
+    }
+}
+
 fn main() {
+    if let Some(code) = zcode_core::ssh::askpass() {
+        std::process::exit(code);
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             let core = Core::open(&dir.join("zcode.db")).map_err(|e| e.to_string())?;
+            core.set_browser(Arc::new(browser::Agent(app.handle().clone())));
+            app.manage(browser::State::default());
             app.manage(AppState { core: Arc::new(core), running: Mutex::new(HashMap::new()), terminals: Default::default() });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guard(tauri::generate_handler![
+            browser::browser,
+            browser::browser_subscribe,
+            browser::terminal_reply,
             list_providers,
             add_provider,
             delete_provider,
@@ -376,6 +488,10 @@ fn main() {
             rename_session,
             delete_session,
             set_session_model,
+            ssh_connect,
+            ssh_dirs,
+            ssh_disconnect,
+            ssh_needs_password,
             set_session_folder,
             list_project_files,
             list_tools,
@@ -399,6 +515,7 @@ fn main() {
             reset_permissions,
             set_session_permission,
             git_branch,
+            clear_session,
             rewind_preview,
             rewind,
             git_status,
@@ -406,12 +523,24 @@ fn main() {
             git_log,
             git_show,
             list_dir,
-            preview_file,
+            read_file,
+            write_file,
+            delete_path,
+            rename_path,
+            create_path,
+            git_info,
+            git_op,
+            git_commit_message,
             term_open,
             term_write,
             term_resize,
             term_close,
-        ])
-        .run(tauri::generate_context!())
-        .expect("error while running zcode");
+        ]))
+        .build(tauri::generate_context!())
+        .expect("failed to start zcode")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                zcode_core::ssh::kill_all();
+            }
+        });
 }

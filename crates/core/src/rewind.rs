@@ -145,6 +145,15 @@ impl Core {
         Ok(RewindPreview { files, commands })
     }
 
+    /// `/clear`: hapus semua pesan sesi. File di disk tidak diubah.
+    pub fn clear_session(&self, session_id: &str) -> Result<()> {
+        let c = self.conn();
+        c.execute("DELETE FROM checkpoints WHERE session_id=?1", [session_id])?;
+        c.execute("DELETE FROM messages WHERE session_id=?1", [session_id])?;
+        c.execute("UPDATE sessions SET last_input=0, last_output=0 WHERE id=?1", [session_id])?;
+        Ok(())
+    }
+
     /// Hapus pesan itu dan semua sesudahnya. File dipulihkan lebih dulu; kalau gagal, riwayat tidak disentuh.
     pub fn rewind(&self, session_id: &str, message_id: &str, restore_files: bool) -> Result<()> {
         let seq = self.user_message_seq(session_id, message_id)?;

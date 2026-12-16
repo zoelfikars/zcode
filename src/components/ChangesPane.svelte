@@ -1,19 +1,32 @@
 <script lang="ts">
   import { api, errText } from '../lib/api';
   import { store } from '../lib/store.svelte';
-  import type { Change } from '../lib/types';
+  import type { Change, GitInfo, GitOp } from '../lib/types';
   import DiffText from './DiffText.svelte';
   import Icon from './Icon.svelte';
 
   let { folder }: { folder: string } = $props();
 
   let changes = $state.raw<Change[] | null>(null);
+  let info = $state.raw<GitInfo | null>(null);
   let error = $state('');
-  let open = $state<{ change: Change; text: string } | null>(null);
+  let open = $state<{ change: Change; staged: boolean; text: string } | null>(null);
+  let message = $state('');
+  let amend = $state(false);
+  let busy = $state('');
+  let confirming = $state('');
+  let newBranch = $state<string | null>(null);
 
-  async function diffOf(c: Change) {
+  const staged = $derived(changes?.filter((c) => c.staged) ?? []);
+  const unstaged = $derived(changes?.filter((c) => c.unstaged) ?? []);
+  const groups = $derived([
+    { title: 'Staged Changes', staged: true, items: staged },
+    { title: 'Changes', staged: false, items: unstaged },
+  ]);
+
+  async function diffOf(c: Change, isStaged: boolean) {
     try {
-      return await api.gitDiff(folder, c.path, c.oldPath, c.status === '?');
+      return await api.gitDiff(folder, c.path, c.oldPath, c.status === '?', isStaged);
     } catch (e) {
       return errText(e);
     }
@@ -21,16 +34,60 @@
 
   async function refresh() {
     try {
-      changes = await api.gitStatus(folder);
-      error = '';
+      [changes, info] = await Promise.all([api.gitStatus(folder), api.gitInfo(folder)]);
       if (open) {
-        const still = changes.find((c) => c.path === open?.change.path);
-        open = still ? { change: still, text: await diffOf(still) } : null;
+        const still = changes.find((c) => c.path === open?.change.path && (open.staged ? c.staged : c.unstaged));
+        open = still ? { change: still, staged: open.staged, text: await diffOf(still, open.staged) } : null;
       }
     } catch (e) {
       error = errText(e);
-      changes = [];
+      changes ??= [];
     }
+  }
+
+  async function run(label: string, task: () => Promise<unknown>) {
+    if (busy) return;
+    busy = label;
+    error = '';
+    try {
+      await task();
+    } catch (e) {
+      error = errText(e);
+    }
+    await refresh();
+    busy = '';
+  }
+
+  const op = (label: string, value: GitOp) => run(label, () => api.gitOp(folder, value));
+  const paths = (items: Change[]) => items.flatMap((c) => (c.oldPath ? [c.oldPath, c.path] : [c.path]));
+
+  function discard(key: string, items: Change[]) {
+    if (confirming !== key) {
+      confirming = key;
+      setTimeout(() => confirming === key && (confirming = ''), 3000);
+      return;
+    }
+    confirming = '';
+    const safe = items.filter((c) => c.work !== 'U');
+    op('Discarding…', { type: 'discard', tracked: safe.filter((c) => c.work !== '?').map((c) => c.path), untracked: safe.filter((c) => c.work === '?').map((c) => c.path) });
+  }
+
+  const commit = () =>
+    run('Committing…', async () => {
+      await api.gitOp(folder, { type: 'commit', message, amend, all: !staged.length && !amend });
+      message = '';
+      amend = false;
+    });
+
+  const generate = () =>
+    run('Writing message…', async () => {
+      if (store.activeId) message = await api.gitCommitMessage(store.activeId);
+    });
+
+  async function branch(value: GitOp) {
+    await op('Switching…', value);
+    newBranch = null;
+    if (store.activeId) await store.refreshMeta(store.activeId);
   }
 
   // Muat saat dibuka, dan lagi setiap giliran model selesai (tool mungkin mengubah file).
@@ -44,26 +101,90 @@
 {#if open}
   <div class="phead">
     <button class="icon-btn" title="Back to changes" onclick={() => (open = null)}><Icon name="back" size={14} /></button>
-    <span class="trunc ppath" title={open.change.path}>{open.change.path}</span>
+    <span class="trunc ppath" title={open.change.path}>{open.change.path}{open.staged ? ' (staged)' : ''}</span>
     <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
   </div>
   <DiffText text={open.text || 'No textual changes.'} />
 {:else}
-  <div class="phead">
-    <span class="ppath">{changes ? `${changes.length} uncommitted file${changes.length === 1 ? '' : 's'}` : 'Loading…'}</span>
+  <div class="phead gitbar">
+    {#if info}
+      {#if newBranch === null}
+        <select value={info.branch} disabled={!!busy} aria-label="Branch" onchange={(e) => {
+          const value = e.currentTarget.value;
+          if (value) branch({ type: 'switch', branch: value });
+          else newBranch = '';
+        }}>
+          {#if !info.branches.includes(info.branch)}<option value={info.branch}>{info.branch}</option>{/if}
+          {#each info.branches as b}<option value={b}>{b}</option>{/each}
+          <option value="">+ New branch…</option>
+        </select>
+      {:else}
+        <!-- svelte-ignore a11y_autofocus -->
+        <input autofocus bind:value={newBranch} placeholder="New branch name, then Enter" spellcheck="false"
+          onkeydown={(e) => {
+            if (e.key === 'Escape') newBranch = null;
+            else if (e.key === 'Enter' && newBranch?.trim()) branch({ type: 'create', branch: newBranch.trim() });
+          }} />
+      {/if}
+    {/if}
+    <span class="sp"></span>
+    <button class="small" disabled={!!busy} title="Fetch" onclick={() => op('Fetching…', { type: 'fetch' })}>Fetch</button>
+    <button class="small" disabled={!!busy || !info?.upstream} title="Pull" onclick={() => op('Pulling…', { type: 'pull' })}>Pull{info?.behind ? ` ↓${info.behind}` : ''}</button>
+    <button class="small" disabled={!!busy} title={info?.upstream ? 'Push' : 'Publish this branch to origin'} onclick={() => op('Pushing…', { type: 'push' })}>{info?.upstream === false ? 'Publish' : 'Push'}{info?.ahead ? ` ↑${info.ahead}` : ''}</button>
     <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
   </div>
-  {#if error}<p class="muted pad">{error}</p>
-  {:else if changes && !changes.length}<p class="muted pad">Working tree clean.</p>{/if}
-  <div class="tree">
-    {#each changes ?? [] as c (c.path)}
-      <button class="tnode" title={c.oldPath ? `${c.oldPath} → ${c.path}` : c.path}
-        onclick={async () => (open = { change: c, text: await diffOf(c) })}>
-        <span class="st st-{c.status === '?' ? 'new' : c.status}">{c.status === '?' ? 'U' : c.status === 'U' ? '!' : c.status}</span>
-        <span class="fname">{c.path.slice(c.path.lastIndexOf('/') + 1)}</span>
-        <span class="fdir trunc">{c.path.includes('/') ? c.path.slice(0, c.path.lastIndexOf('/')) : ''}</span>
-        {#if c.staged}<span class="staged">staged</span>{/if}
+  <div class="commitbox">
+    <textarea bind:value={message} rows="3" placeholder="Message (Ctrl+Enter to commit)" spellcheck="false" aria-label="Commit message"
+      onkeydown={(e) => e.key === 'Enter' && e.ctrlKey && commit()}></textarea>
+    <div class="crow">
+      <button class="primary" disabled={!!busy || (!amend && (!message.trim() || !changes?.length))} onclick={commit}>
+        {amend ? 'Amend last commit' : staged.length || !unstaged.length ? 'Commit' : 'Commit All'}
       </button>
+      <button class="small" disabled={!!busy || !changes?.length} title="Uses this session's model" onclick={generate}>Generate message</button>
+    </div>
+    <div class="crow">
+      <label><input type="checkbox" bind:checked={amend} /> Amend</label>
+      <span class="sp"></span>
+      <button class="small" disabled={!!busy || !changes?.length} onclick={() => op('Stashing…', { type: 'stash' })}>Stash</button>
+      <button class="small" disabled={!!busy || !info?.stashes} onclick={() => op('Restoring stash…', { type: 'stashPop' })}>Pop stash{info?.stashes ? ` (${info.stashes})` : ''}</button>
+    </div>
+    {#if busy}<small class="muted">{busy}</small>{/if}
+    {#if error}<small class="ssherr">{error}</small>{/if}
+  </div>
+  <div class="tree">
+    {#if !changes}<p class="muted pad">Loading…</p>{:else if !changes.length}<p class="muted pad">Working tree clean.</p>{/if}
+    {#each groups as g}
+      {#if g.items.length}
+        <div class="ghead2">
+          <span>{g.title} ({g.items.length})</span>
+          <span class="sp"></span>
+          {#if g.staged}
+            <button disabled={!!busy} title="Unstage all" onclick={() => op('Unstaging…', { type: 'unstage', paths: [] })}>−</button>
+          {:else}
+            <button class:danger={confirming === 'all'} disabled={!!busy} title="Discard all changes" onclick={() => discard('all', g.items)}>{confirming === 'all' ? 'Discard all?' : '↶'}</button>
+            <button disabled={!!busy} title="Stage all" onclick={() => op('Staging…', { type: 'stage', paths: [] })}>+</button>
+          {/if}
+        </div>
+        {#each g.items as c (c.path)}
+          {@const letter = g.staged ? c.status : c.work}
+          <div class="trow2">
+            <button class="tnode" title={c.oldPath ? `${c.oldPath} → ${c.path}` : c.path}
+              onclick={async () => (open = { change: c, staged: g.staged, text: await diffOf(c, g.staged) })}>
+              <span class="st st-{letter === '?' ? 'new' : letter}">{letter === '?' ? 'U' : letter === 'U' ? '!' : letter}</span>
+              <span class="fname">{c.path.slice(c.path.lastIndexOf('/') + 1)}</span>
+              <span class="fdir trunc">{c.path.includes('/') ? c.path.slice(0, c.path.lastIndexOf('/')) : ''}</span>
+            </button>
+            {#if g.staged}
+              <button class="tact" disabled={!!busy} title="Unstage" onclick={() => op('Unstaging…', { type: 'unstage', paths: paths([c]) })}>−</button>
+            {:else}
+              {#if c.work !== 'U'}
+                <button class="tact" class:danger={confirming === c.path} disabled={!!busy} title="Discard changes" onclick={() => discard(c.path, [c])}>{confirming === c.path ? 'Discard?' : '↶'}</button>
+              {/if}
+              <button class="tact" disabled={!!busy} title="Stage" onclick={() => op('Staging…', { type: 'stage', paths: [c.path] })}>+</button>
+            {/if}
+          </div>
+        {/each}
+      {/if}
     {/each}
   </div>
 {/if}

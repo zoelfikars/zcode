@@ -109,7 +109,7 @@ citing file paths and line numbers. Your reply is all the caller sees.\n{}",
             history.push(ChatMessage { role: "assistant".into(), parts });
 
             let nearly_full = attempt.usage.is_some_and(|(input, _)| input > job.window / 4 * 3);
-            let mut results = vec![];
+            let (mut results, mut images) = (vec![], vec![]);
             for (i, call) in calls.iter().enumerate() {
                 // Dicek di sini, bukan cuma lewat daftar tool: model bisa saja memanggil tool lain.
                 let (mut content, is_error) = if call.name == "skill" {
@@ -129,9 +129,14 @@ citing file paths and line numbers. Your reply is all the caller sees.\n{}",
                 if i + 1 == calls.len() && (nearly_full || step + 2 >= MAX_STEPS) {
                     content.push_str(WRAP_UP);
                 }
+                if !is_error {
+                    images.extend(tools::image_of(job.folder, &call.name, &call.args));
+                }
                 results.push(Part::ToolResult { id: call.id.clone(), content, is_error });
             }
+            results.append(&mut images);
             history.push(ChatMessage { role: "tool".into(), parts: results });
+            crate::chat::limit_images(&mut history, self.max_images());
         }
         ("Error: subagent reached its step limit without a report".into(), true, false)
     }

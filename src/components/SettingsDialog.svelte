@@ -2,6 +2,7 @@
   import { errText } from '../lib/api';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+  import ShortcutSettings from './ShortcutSettings.svelte';
   import McpSettings from './McpSettings.svelte';
   import type { Kind } from '../lib/types';
 
@@ -12,6 +13,7 @@
   let busy = $state(false);
   let note = $state('');
   let refreshing = $state<string | null>(null);
+  let tab = $state<'tools' | 'mcp' | 'providers' | 'shortcuts'>('tools');
 
   function onKind() {
     if (!baseUrl) baseUrl = kind === 'anthropic' ? 'https://api.anthropic.com' : '';
@@ -42,17 +44,36 @@
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="overlay" onclick={() => (store.showSettings = false)}>
-  <div class="dialog" onclick={(e) => e.stopPropagation()}>
+  <div class="dialog settings" onclick={(e) => e.stopPropagation()}>
     <header><h2>Settings</h2><button class="x" onclick={() => (store.showSettings = false)}>✕</button></header>
 
+    <div class="sbody">
+      <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
+      <nav class="stabs" role="tablist">
+        {#each [['tools', 'Tools'], ['mcp', 'MCP'], ['providers', 'Providers'], ['shortcuts', 'Shortcuts']] as [id, label]}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <button class="stab" class:on={tab === id} role="tab" aria-selected={tab === id} onclick={() => (tab = id as typeof tab)}>{label}</button>
+        {/each}
+      </nav>
+
+      <div class="spane">
+
+    {#if tab === 'tools'}
     <h3 class="first">Tools</h3>
     <label class="toggle">
       <input type="checkbox" checked={store.toolsEnabled} onchange={(e) => store.setToolsEnabled(e.currentTarget.checked)} />
       <span>
-        <b>Enable tools in project sessions</b>
-        <small class="muted">The model can read, search and edit files and run commands in the project folder (edits and commands ask for permission). Plain chats never use tools.</small>
+        <b>Enable tools</b>
+        <small class="muted">The model can read, search and edit files and run commands in the project folder (edits and commands ask for permission). Plain chats only get web search and web page reading.</small>
       </span>
     </label>
+
+    <div class="tset">
+      <b>Images per request</b>
+      <small class="muted">Some providers reject requests with too many images. Images you attached are kept first, then the newest screenshots; older ones stay in the session but are not sent. 0 sends no images.</small>
+      <input class="num" type="number" min="0" max="100" value={store.maxImages}
+        onchange={async (e) => { const el = e.currentTarget; await store.setMaxImages(el.valueAsNumber); el.value = String(store.maxImages); }} />
+    </div>
 
     <details class="tdet">
       <summary><Icon name="right" size={13} /> Available tools <span class="muted">({store.tools.length})</span></summary>
@@ -61,15 +82,17 @@
         <div class="trow">
           <code>{t.name}</code>
           <span class="tdesc">{t.description}<span class="tp">{t.params.join(', ')}</span></span>
-          {#if t.needsPermission}<span class="perm">asks permission</span>{:else}<span class="free">read-only</span>{/if}
+          {#if t.needsPermission}<span class="tperm">asks permission</span>{:else}<span class="free">read-only</span>{/if}
         </div>
       {/each}
     </div>
     </details>
-
+    {:else if tab === 'shortcuts'}
+    <ShortcutSettings />
+    {:else if tab === 'mcp'}
     <McpSettings />
-
-    <h3>Providers</h3>
+    {:else}
+    <h3 class="first">Providers</h3>
     <div class="plist">
       {#each store.providers as p}
         <div class="prow">
@@ -107,5 +130,9 @@
       {#if note}<p class="note">{note}</p>{/if}
       <button class="primary" disabled={busy}>{busy ? 'Adding…' : 'Add & fetch models'}</button>
     </form>
+    {/if}
+
+      </div>
+    </div>
   </div>
 </div>

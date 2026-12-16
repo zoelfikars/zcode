@@ -47,7 +47,7 @@
         onclick={(e) => e.stopPropagation()} />
     {:else}
       <span class="trunc stitle">{s.title}</span>
-      {#if s.id in store.perm}<span class="dot ask" title="Waiting for your permission"></span>
+      {#if s.id in store.perm}<span class="dot ask" title="Waiting for you"></span>
       {:else if s.id in store.running}<span class="dot" title="Working"></span>{/if}
       <span class="sact">
         {#if confirmDel === s.id}
@@ -80,6 +80,7 @@
         <span class="ghead gtitle trunc" onclick={() => (collapsed[g.folder] = !collapsed[g.folder])} title={g.folder || 'No folder selected yet'}>
           <Icon name="folder" size={13} />
           <span class="trunc">{g.folder ? base(g.folder) : 'No folder yet'}</span>
+          {#if g.folder.startsWith('ssh://')}<span class="sshtag">SSH</span>{/if}
           <span class="chev" class:closed={collapsed[g.folder]}><Icon name="down" size={12} /></span>
           {#if g.folder}<button class="icon-btn" title="New session in this folder" onclick={(e) => { e.stopPropagation(); store.newSessionIn(g.folder); }}><Icon name="plus" size={13} /></button>{/if}
         </span>

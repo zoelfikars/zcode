@@ -66,6 +66,17 @@
   // Regenerate = kirim ulang pesan user terakhir; jalurnya sama dengan edit, termasuk tanya soal file.
   const lastPrompt = $derived(store.messages.filter((m) => m.role === 'user' && m.parts[0]?.type !== 'summary').at(-1));
 
+  let copied = $state('');
+  async function copy(key: string, text: string) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (e) {
+      return store.fail(e);
+    }
+    copied = key;
+    setTimeout(() => copied === key && (copied = ''), 1200);
+  }
+
   // ---- edit pesan sendiri ----
   let editing = $state<{ id: string; text: string; removed: number[] } | null>(null);
   const isPasted = (p: Part) => p.type === 'image' || (p.type === 'file' && !!p.pasted);
@@ -84,6 +95,10 @@
   }
 
 </script>
+
+{#snippet copyButton(key: string, text: string)}
+  <button title="Copy" onclick={() => copy(key, text)}><Icon name={copied === key ? 'check' : 'copy'} size={13} /> {copied === key ? 'Copied' : 'Copy'}</button>
+{/snippet}
 
 <svelte:document onmouseup={() => setTimeout(onSelect)} onkeyup={(e) => e.shiftKey && onSelect()} />
 
@@ -135,6 +150,7 @@
                 <div class="mact">
                   <button title="Edit and resend; later messages are removed" disabled={store.busy}
                     onclick={() => (editing = { id: m.id, text: m.text, removed: [] })}><Icon name="pencil" size={13} /> Edit</button>
+                  {@render copyButton(m.id, m.text)}
                   <button title="Quote this message" onclick={() => store.quote(m.text)}><Icon name="quote" size={13} /> Quote</button>
                 </div>
               </div>
@@ -146,6 +162,7 @@
               <div class="abody">
                 <Markdown text={block.text} />
                 <div class="mact">
+                  {@render copyButton(block.key, block.text)}
                   <button title="Quote this answer" onclick={() => store.quote(block.text)}><Icon name="quote" size={13} /> Quote</button>
                 </div>
               </div>

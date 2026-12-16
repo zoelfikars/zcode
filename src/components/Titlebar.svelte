@@ -6,7 +6,7 @@
   const win = getCurrentWindow();
   const a = $derived(store.active);
   const PANES: { id: Pane; icon: string; label: string }[] = [
-    { id: 'files', icon: 'files', label: 'Files' },
+    { id: 'files', icon: 'files', label: 'Editor' },
     { id: 'changes', icon: 'diff', label: 'Changes' },
     { id: 'terminal', icon: 'terminal', label: 'Terminal' },
     { id: 'browser', icon: 'globe', label: 'Browser' },

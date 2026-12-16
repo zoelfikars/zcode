@@ -2,10 +2,10 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { loadPasted, loadTexts } from './drafts';
 import { api, errText } from './api';
 import { closeSessionTerminals } from './terminals.svelte';
+import { browser } from './browser.svelte';
 import { pastedOf, readPasted } from './paste';
 import type {
-  RewindPreview, Pasted, ToolInfo, ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, SessionKind, TurnEvent,
-} from './types';
+  RewindPreview, Pasted, ToolInfo, ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, SessionKind, TurnEvent, Decision } from './types';
 
 const SIDEBAR_KEY = 'zcode.sidebar';
 export type Pane = 'files' | 'changes' | 'terminal' | 'browser' | 'graph';
@@ -58,8 +58,11 @@ class Store {
   panel = $state<Pane | null>(null);
   tools = $state<ToolInfo[]>([]);
   /** Alert "pilih folder dulu" muncul saat kirim pesan di sesi project tanpa folder. */
-  folderPrompt = $state(false);
+  /** 'send' = dibuka karena pengiriman pesan tertahan, jadi dilanjutkan sesudahnya. */
+  folderPrompt = $state<boolean | 'send'>(false);
+  private checkingSsh = false;
   toolsEnabled = $state(true);
+  maxImages = $state(4);
   sidebarOpen = $state(typeof localStorage === 'undefined' ? true : localStorage.getItem(SIDEBAR_KEY) !== 'closed');
   ready = $state(false);
 
@@ -160,6 +163,7 @@ class Store {
     this.draftsLoaded = true;
     try {
       this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
+      this.maxImages = Number((await api.getSetting('max_images')) ?? 4);
       this.tools = await api.listTools();
       await this.reloadProviders();
       await this.reloadSessions();
@@ -177,6 +181,16 @@ class Store {
       await api.setSetting('tools', on ? 'true' : 'false');
       this.toolsEnabled = on;
       await this.refreshCtx();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async setMaxImages(n: number) {
+    n = Math.min(Math.max(Math.round(n) || 0, 0), 100);
+    try {
+      await api.setSetting('max_images', String(n));
+      this.maxImages = n;
     } catch (e) {
       this.fail(e);
     }
@@ -299,6 +313,7 @@ class Store {
     try {
       await api.deleteSession(id);
       closeSessionTerminals(id);
+      browser.dropSession(id);
       delete this.inputs[id];
       this.setPasted(id, []);
       await this.reloadSessions();
@@ -314,16 +329,45 @@ class Store {
   }
 
   /** Pilih / ganti folder sesi project lewat dialog. true kalau folder berhasil diset. */
+  private async setFolder(sessionId: string, folder: string) {
+    await api.setSessionFolder(sessionId, folder);
+    closeSessionTerminals(sessionId); // shell lama masih di folder sebelumnya
+    await this.reloadSessions();
+    await this.refreshMeta(sessionId);
+  }
+
+  /** Folder di server lain; melempar pesan error kalau gagal. */
+  async useSshFolder(host: string, path: string) {
+    const a = this.active;
+    if (!a || a.kind !== 'project' || a.id in this.running) return;
+    const folder = `ssh://${host}${path}`;
+    const send = this.folderPrompt === 'send';
+    if (folder !== a.folder) await this.setFolder(a.id, folder); // folder sama = hanya login ulang
+    this.folderPrompt = false;
+    if (send) await this.submit();
+  }
+
+  /** Tutup terminal SSH, matikan koneksi yang masih jalan, dan lupakan password. */
+  async disconnectSsh(host: string) {
+    for (const s of this.sessions) if (s.folder.startsWith(`ssh://${host}/`)) closeSessionTerminals(s.id);
+    await api.sshDisconnect(host);
+    this.folderPrompt = false;
+  }
+
+  /** Sesi SSH memilih folder di servernya, bukan lewat dialog lokal. */
   async chooseFolder(): Promise<boolean> {
+    if (!this.active?.folder.startsWith('ssh://')) return this.chooseLocalFolder();
+    this.folderPrompt = true;
+    return false;
+  }
+
+  private async chooseLocalFolder(): Promise<boolean> {
     const a = this.active;
     if (!a || a.kind !== 'project' || a.id in this.running) return false;
     try {
       const folder = await open({ directory: true, title: 'Select project folder', defaultPath: a.folder || undefined });
       if (typeof folder !== 'string') return false;
-      await api.setSessionFolder(a.id, folder);
-      closeSessionTerminals(a.id); // shell lama masih di folder sebelumnya
-      await this.reloadSessions();
-      await this.refreshMeta(a.id);
+      await this.setFolder(a.id, folder);
       return true;
     } catch (e) {
       this.fail(e);
@@ -465,19 +509,35 @@ class Store {
   /** Dipanggil tombol kirim / Enter. Sesi project tanpa folder memunculkan alert dulu. */
   async submit() {
     const a = this.active;
-    const text = this.input;
-    const pasted = this.pasted;
-    if (!a || (!text.trim() && !pasted.length) || a.id in this.running) return;
+    if (!a || (!this.input.trim() && !this.pasted.length) || a.id in this.running || this.checkingSsh) return;
     if (a.kind === 'project' && !a.folder) {
-      this.folderPrompt = true;
+      this.folderPrompt = 'send';
       return;
     }
+    if (a.folder.startsWith('ssh://') && ((await this.loginExpired(a.folder, 'send')) || this.activeId !== a.id)) return;
+    const text = this.input;
+    const pasted = this.pasted;
     this.input = '';
     this.setPasted(a.id, []);
     // Gagal sebelum pesan tersimpan: kembalikan, jangan sampai ketikan dan lampiran hilang.
     if (!(await this.send(a, text, [], pasted))) {
       this.inputs[a.id] ||= text;
       if (!this.pastedDrafts[a.id]?.length) this.setPasted(a.id, pasted);
+    }
+  }
+
+  /** Password SSH sudah tidak berlaku: buka form login sebelum ada yang dikirim. */
+  private async loginExpired(folder: string, prompt: boolean | 'send'): Promise<boolean> {
+    this.checkingSsh = true;
+    try {
+      if (!(await api.sshNeedsPassword(folder))) return false;
+      this.folderPrompt = prompt;
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    } finally {
+      this.checkingSsh = false;
     }
   }
 
@@ -512,6 +572,8 @@ class Store {
       this.error = 'Select a model first';
       return false;
     }
+    // juga sebelum dipotong: login dulu, baru kirim ulang
+    if (a.folder.startsWith('ssh://') && (await this.loginExpired(a.folder, true))) return false;
     try {
       const preview = await api.rewindPreview(a.id, message.id);
       if (preview.files.length) this.rewindAsk = { sessionId: a.id, message, text, preview };
@@ -546,8 +608,21 @@ class Store {
 
   /** Dari alert: pilih folder, lalu lanjutkan pengiriman yang tertunda. */
   async confirmFolderPrompt() {
+    const send = this.folderPrompt === 'send';
     this.folderPrompt = false;
-    if (await this.chooseFolder()) await this.submit();
+    if ((await this.chooseLocalFolder()) && send) await this.submit();
+  }
+
+  async clear() {
+    const id = this.activeId;
+    if (!id || id in this.running) return;
+    try {
+      await api.clear(id);
+      const messages = await api.getMessages(id);
+      if (this.activeId === id) this.messages = messages;
+    } catch (e) {
+      this.fail(e);
+    }
   }
 
   async compact() {
@@ -556,7 +631,7 @@ class Store {
     await this.run(id, (on) => api.compact(id, on));
   }
 
-  async respond(decision: 'allow' | 'always' | 'deny') {
+  async respond(decision: Decision) {
     const id = this.activeId;
     const req = id ? this.perm[id] : null;
     if (!id || !req) return;

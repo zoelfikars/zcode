@@ -1,6 +1,8 @@
 //! zcode-core: logika inti harness (provider, sesi, instruksi, context).
 //! Tidak bergantung pada UI sama sekali.
 
+pub mod ask;
+pub mod browser;
 pub mod chat;
 pub mod context;
 pub mod custom;
@@ -17,9 +19,11 @@ pub mod retry;
 pub mod rewind;
 pub mod secrets;
 pub mod skills;
+pub mod ssh;
 pub mod subagent;
 pub mod tools;
 pub mod types;
+pub mod web;
 pub mod workspace;
 
 pub use db::Core;

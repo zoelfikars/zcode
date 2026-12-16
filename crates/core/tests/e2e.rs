@@ -41,6 +41,19 @@ fn reply(body: &str) -> String {
             r#"{"choices":[],"usage":{"prompt_tokens":30000,"completion_tokens":20}}"#,
         ]);
     }
+    if text.contains("lihat gambar") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"i1","function":{"name":"read","arguments":"{\"path\":\"shot.png\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
+        ]);
+    }
+    if text.contains("cek tampilan") {
+        let url = if text.contains("luar") { "https://example.com/" } else { "http://localhost:3000/" };
+        return sse(&[
+            &format!(r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"o1","function":{{"name":"browser_open","arguments":"{{\"url\":\"{url}\"}}"}}}},{{"index":1,"id":"o2","function":{{"name":"browser_screenshot","arguments":"{{}}"}}}},{{"index":2,"id":"o3","function":{{"name":"terminal_read","arguments":"{{}}"}}}}]}}}}]}}"#),
+            r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
+        ]);
+    }
     if text.contains("mikir") {
         return sse(&[
             r#"{"choices":[{"delta":{"reasoning_content":"RAHASIA-PIKIRAN"}}]}"#,
@@ -66,6 +79,11 @@ fn reply(body: &str) -> String {
         return sse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s1","function":{"name":"write","arguments":"{\"path\":\"nakal.txt\",\"content\":\"x\"}"}},{"index":1,"id":"s2","function":{"name":"skill","arguments":"{\"name\":\"zz-uji-skill\"}"}}]}}]}"#,
             r#"{"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":5}}"#,
+        ]);
+    }
+    if text.contains("tanya dulu") && !text.contains("pakai B") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"q1","function":{"name":"ask_user","arguments":"{\"questions\":[{\"question\":\"A atau B?\",\"options\":[\"A\",\"B\"]}]}"}}]}}]}"#,
         ]);
     }
     if text.contains("tulis file") {
@@ -450,7 +468,7 @@ async fn project_needs_folder_and_attachments_work() {
 }
 
 #[tokio::test]
-async fn plain_chat_has_no_tools_folder_or_instructions() {
+async fn plain_chat_has_only_web_tools_and_no_folder_or_instructions() {
     let e = setup("chat").await;
     let core = &e.core;
     let chat = core.create_session("chat", Some(e.project.to_str().unwrap()), Some(&e.p.id), Some("alpha-1")).unwrap();
@@ -473,11 +491,12 @@ async fn plain_chat_has_no_tools_folder_or_instructions() {
     {
         let b = e.bodies.lock().unwrap();
         let body = b.last().unwrap();
-        assert!(!body.contains("\"tools\"") && !body.contains("Working directory") && !body.contains("AGENTS-MARKER"), "{body}");
+        assert!(body.contains("web_search") && body.contains("web_fetch") && !body.contains("\"bash\"") && !body.contains("\"read\""), "{body}");
+        assert!(!body.contains("Working directory") && !body.contains("AGENTS-MARKER"), "{body}");
     }
     assert!(!errors(&run("x", vec!["notes.txt".into()]).await).is_empty(), "lampiran ditolak di chat biasa");
     let cu = core.context_usage(&chat.id).unwrap();
-    assert_eq!((cu.tool_tokens, cu.instruction_tokens), (0, 0));
+    assert!(cu.tool_tokens > 0 && cu.instruction_tokens == 0);
 
     // setting global: tools dimatikan -> sesi project juga tanpa tools
     assert!(core.tools_enabled());
@@ -538,6 +557,9 @@ async fn edit_rewinds_history_and_optionally_files() {
     assert_eq!(core.rewind_preview(&e.s.id, &m).unwrap().files[0].action, "restore");
     core.rewind(&e.s.id, &m, true).unwrap();
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "asli");
+    e.turn("halo").await;
+    core.clear_session(&e.s.id).unwrap();
+    assert!(core.get_messages(&e.s.id).unwrap().is_empty());
     e.cleanup();
 }
 
@@ -768,4 +790,81 @@ async fn pasted_image_and_text_reach_the_model_and_survive_history() {
     e.core.run_turn_with(&e.s.id, "a", &[], &bad, &Notify::new(), |ev| evs.push(ev)).await.unwrap();
     assert!(evs.iter().any(|ev| matches!(ev, TurnEvent::Error { .. })));
     e.cleanup();
+}
+
+#[tokio::test]
+async fn read_shows_project_images_to_the_model() {
+    let e = setup("readimg").await;
+    std::fs::write(e.project.join("shot.png"), b"halo").unwrap();
+    no_error(&e.turn("lihat gambar").await);
+
+    let body: Value = serde_json::from_str(e.bodies.lock().unwrap().last().unwrap()).unwrap();
+    let msgs = body["messages"].as_array().unwrap();
+    let [tool, image] = &msgs[msgs.len() - 2..] else { unreachable!() };
+    assert!(tool["content"].as_str().unwrap().contains("is an image"), "{tool}");
+    assert_eq!(image["role"], "user");
+    assert_eq!(image["content"][1]["image_url"]["url"], "data:image/png;base64,aGFsbw==");
+    e.cleanup();
+}
+
+struct FakeBrowser(Mutex<String>);
+
+impl zcode_core::browser::Browser for FakeBrowser {
+    fn url(&self, _: &str) -> String {
+        self.0.lock().unwrap().clone()
+    }
+    fn run<'a>(&'a self, _: &'a str, name: &'a str, args: &'a Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = zcode_core::browser::Output> + Send + 'a>> {
+        Box::pin(async move {
+            if name == "browser_open" {
+                *self.0.lock().unwrap() = args["url"].as_str().unwrap().into();
+                return Ok(("Opened.".into(), None));
+            }
+            let shot = zcode_core::provider::Part::Image { name: "s.jpg".into(), media_type: "image/jpeg".into(), data: "aGFsbw==".into() };
+            Ok(("Screenshot.".into(), Some(shot)))
+        })
+    }
+}
+
+#[tokio::test]
+async fn browser_is_free_on_localhost_and_asks_elsewhere() {
+    let e = setup("browser").await;
+    e.core.set_browser(Arc::new(FakeBrowser(Default::default())));
+    let asked = |evs: &[TurnEvent]| evs.iter().filter(|ev| matches!(ev, TurnEvent::Permission { .. })).count();
+
+    let evs = e.turn("cek tampilan").await;
+    no_error(&evs);
+    assert_eq!(asked(&evs), 0);
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("data:image/jpeg;base64,aGFsbw=="));
+
+    let mut evs = vec![];
+    e.core
+        .run_turn(&e.s.id, "cek tampilan luar", &[], &Notify::new(), |ev| {
+            if let TurnEvent::Permission { request } = &ev {
+                e.core.respond_permission(&request.id, Decision::Allow);
+            }
+            evs.push(ev);
+        })
+        .await
+        .unwrap();
+    no_error(&evs);
+    assert_eq!(asked(&evs), 2); // membuka, lalu memotret halaman luar
+    e.cleanup();
+}
+
+#[test]
+fn only_this_machine_counts_as_local() {
+    use zcode_core::browser::is_local;
+    assert!(is_local("http://localhost:3000/a") && is_local("http://127.0.0.1") && is_local("http://[::1]:5173"));
+    assert!(!is_local("https://example.com") && !is_local("http://localhost.evil.com"));
+    assert!(!is_local("http://evil.com\\.localhost") && !is_local("http://localhost@evil.com"));
+}
+
+#[tokio::test]
+async fn ask_user_waits_for_the_answer_even_in_bypass() {
+    let e = setup("project").await;
+    e.core.set_session_permission(&e.s.id, "bypass").unwrap();
+    let evs = e.turn_with("tanya dulu", |_, _| Some(Decision::Answer("pakai B".into())), Arc::new(Notify::new())).await;
+    no_error(&evs);
+    let bodies = e.bodies.lock().unwrap();
+    assert!(bodies.last().unwrap().contains("pakai B"), "{}", bodies.last().unwrap());
 }
