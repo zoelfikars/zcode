@@ -92,6 +92,24 @@ fn list_tools() -> Vec<zcode_core::tools::ToolInfo> {
 }
 
 #[tauri::command]
+fn list_commands(folder: Option<String>) -> Vec<zcode_core::custom::CustomCommand> {
+    let folder = folder.filter(|f| !f.trim().is_empty());
+    zcode_core::custom::list(folder.as_deref().map(std::path::Path::new))
+}
+
+#[tauri::command]
+fn create_command(
+    folder: Option<String>,
+    scope: String,
+    name: String,
+    description: String,
+    body: String,
+) -> Res<String> {
+    let folder = folder.filter(|f| !f.trim().is_empty());
+    zcode_core::custom::create(folder.as_deref().map(std::path::Path::new), &scope, &name, &description, &body)
+}
+
+#[tauri::command]
 fn get_setting(s: State<'_, AppState>, key: String) -> Res<Option<String>> {
     s.core.get_setting(&key)
 }
@@ -313,6 +331,8 @@ fn main() {
             set_session_folder,
             list_project_files,
             list_tools,
+            list_commands,
+            create_command,
             get_setting,
             set_setting,
             get_messages,

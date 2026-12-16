@@ -1,5 +1,5 @@
 import { store } from './store.svelte';
-import type { SessionKind } from './types';
+import type { CustomCommand, SessionKind } from './types';
 
 /**
  * Daftar slash command. Untuk menambah / mengubah command, cukup edit array ini:
@@ -13,6 +13,16 @@ export interface Command {
   description: string;
   kinds?: SessionKind[];
   run: () => void | Promise<void>;
+  /** Diisi untuk command dari file `.md`; command ini tidak punya aksi, isinya dikirim sebagai prompt. */
+  custom?: CustomCommand;
+}
+
+/** `$ARGUMENTS` = semua teks sesudah nama command, `$1`…`$9` = kata ke-n. Tanpa placeholder, teksnya ditambahkan di akhir. */
+export function expandCommand(body: string, args: string): string {
+  const rest = args.trim();
+  if (!/\$(ARGUMENTS|[1-9])/.test(body)) return rest ? `${body}\n\n${rest}` : body;
+  const words = rest.split(/\s+/);
+  return body.replace(/\$(ARGUMENTS|[1-9])/g, (_, k: string) => (k === 'ARGUMENTS' ? rest : (words[Number(k) - 1] ?? '')));
 }
 
 export const COMMANDS: Command[] = [
@@ -20,6 +30,16 @@ export const COMMANDS: Command[] = [
     name: 'compact',
     description: 'Summarize the earlier conversation to free up context space',
     run: () => store.compact(),
+  },
+  {
+    name: 'commands',
+    description: 'How custom commands work, and the ones you have',
+    run: () => { store.commandsDialog = 'guide'; },
+  },
+  {
+    name: 'create-command',
+    description: 'Make your own / command (writes the .md file for you)',
+    run: () => { store.commandsDialog = 'create'; },
   },
   {
     name: 'tools',
@@ -79,11 +99,13 @@ export const COMMANDS: Command[] = [
   },
 ];
 
-/** Command yang tersedia untuk jenis sesi ini dan cocok dengan awalan/kata yang diketik. */
-export function matchCommands(query: string, kind: SessionKind): Command[] {
+/** Command yang tersedia untuk jenis sesi ini dan cocok dengan awalan/kata yang diketik. Bawaan menang atas file. */
+export function matchCommands(query: string, kind: SessionKind, custom: CustomCommand[] = []): Command[] {
   const q = query.toLowerCase();
-  return COMMANDS
-    .filter((c) => !c.kinds || c.kinds.includes(kind))
+  const fromFiles: Command[] = custom
+    .filter((c) => !COMMANDS.some((b) => b.name === c.name))
+    .map((c) => ({ name: c.name, description: c.description, custom: c, run: () => {} }));
+  return [...COMMANDS.filter((c) => !c.kinds || c.kinds.includes(kind)), ...fromFiles]
     .filter((c) => !q || c.name.includes(q))
     .sort((a, b) => Number(!a.name.startsWith(q)) - Number(!b.name.startsWith(q)));
 }

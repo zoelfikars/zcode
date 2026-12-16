@@ -1,8 +1,10 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { matchCommands, type Command } from '../lib/commands';
+  import { expandCommand, matchCommands, type Command } from '../lib/commands';
+  import { api } from '../lib/api';
   import { searchFiles } from '../lib/search';
   import { store } from '../lib/store.svelte';
+  import type { CustomCommand } from '../lib/types';
   import ContextBar from './ContextBar.svelte';
   import Icon from './Icon.svelte';
   import ModeChip from './ModeChip.svelte';
@@ -67,7 +69,17 @@
 
   // ---- /command ----
   const cmdToken = $derived(/^\/(\S*)$/.exec(store.input));
-  const cmdMatches = $derived<Command[]>(cmdToken && a ? matchCommands(cmdToken[1], a.kind) : []);
+  // Command dari file .md: dibaca ulang setiap kali user mulai mengetik "/", jadi file baru langsung muncul.
+  let custom = $state.raw<CustomCommand[]>([]);
+  const slash = $derived(store.input.startsWith('/'));
+  const commandFolder = $derived(a?.kind === 'project' ? a.folder || null : null);
+  $effect(() => {
+    slash;
+    const folder = commandFolder;
+    api.listCommands(folder).then((list) => { if (folder === commandFolder) custom = list; }).catch(() => (custom = []));
+  });
+  const cmdMatches = $derived<Command[]>(cmdToken && a ? matchCommands(cmdToken[1], a.kind, custom) : []);
+
 
   const mode = $derived<'cmd' | 'file' | null>(dismissed ? null : cmdMatches.length ? 'cmd' : fileMatches.length ? 'file' : null);
   const count = $derived(mode === 'cmd' ? cmdMatches.length : fileMatches.length);
@@ -101,7 +113,9 @@
   }
 
   async function runCommand(c: Command) {
-    store.input = '';
+    // Command dari file hanya diisikan dulu, supaya argumennya bisa ditambahkan sebelum dikirim.
+    store.input = c.custom ? `/${c.name} ` : '';
+    if (c.custom) caret = store.input.length;
     await c.run();
     ta?.focus();
   }
@@ -134,10 +148,11 @@
     const t = store.input.trim();
     if (!t) return;
     // "/nama" yang persis cocok dengan satu command dijalankan, bukan dikirim ke model.
-    const m = /^\/(\S+)$/.exec(t);
-    const cmd = m && a ? matchCommands(m[1], a.kind).find((c) => c.name === m[1].toLowerCase()) : undefined;
-    if (cmd) return void runCommand(cmd);
+    const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(t);
+    const cmd = m && a ? matchCommands(m[1], a.kind, custom).find((c) => c.name === m[1].toLowerCase()) : undefined;
+    if (cmd && !cmd.custom && !m![2]) return void runCommand(cmd);
     if (store.busy || !ready) return;
+    if (cmd?.custom) store.input = expandCommand(cmd.custom.body, m![2] ?? '');
     store.submit();
   }
 
@@ -159,6 +174,7 @@
                 onmousedown={(e) => { e.preventDefault(); runCommand(c); }} onmouseenter={() => (sel = i)}>
                 <span class="mname">/{c.name}</span>
                 <span class="mdesc">{c.description}</span>
+                {#if c.custom}<span class="mscope">{c.custom.scope}</span>{/if}
               </div>
             {/each}
           {:else}

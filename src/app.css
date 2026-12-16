@@ -403,3 +403,21 @@ details.tool.wait .ti { color: var(--warn); }
 .regen { display: flex; margin: 2px 0 8px; }
 .regen button { background: none; border: 1px solid transparent; color: var(--muted); font-size: 12px; padding: 3px 8px; display: inline-flex; gap: 6px; align-items: center; }
 .regen button:hover { color: var(--text); border-color: var(--line2); }
+
+.mopt .mscope { margin-left: auto; font-size: 11px; color: var(--muted); border: 1px solid var(--line2); border-radius: 5px; padding: 0 5px; }
+
+.cmds .ctabs { display: flex; gap: 4px; margin: 6px 0 14px; }
+.cmds .ctabs button { background: none; border-color: transparent; color: var(--muted); }
+.cmds .ctabs button.on { background: var(--panel2); color: var(--text); }
+.cmds p { line-height: 1.5; margin: 0 0 10px; }
+.cmds .small { font-size: 12px; }
+.rules { display: grid; grid-template-columns: 90px 1fr; gap: 6px 12px; margin: 0 0 12px; font-size: 13px; line-height: 1.5; }
+.rules dt { color: var(--muted); } .rules dd { margin: 0; }
+.example { background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; font-size: 12px; white-space: pre-wrap; margin: 0; }
+.crow { display: flex; gap: 12px; align-items: baseline; padding: 6px 0; font-size: 13px; }
+.crow .cdesc { flex: 1; min-width: 0; } .crow .cdesc small { display: block; font-size: 11px; overflow-wrap: anywhere; }
+.crow .mscope { font-size: 11px; color: var(--muted); border: 1px solid var(--line2); border-radius: 5px; padding: 0 5px; }
+.cmds form label { display: block; margin-bottom: 10px; font-size: 13px; }
+.cmds form input, .cmds form textarea, .cmds form select { display: block; width: 100%; margin-top: 4px; }
+.cmds form textarea { resize: vertical; font-family: inherit; }
+.cmds .arow { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }

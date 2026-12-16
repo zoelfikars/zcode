@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod context;
+pub mod custom;
 pub mod db;
 pub mod compact;
 pub mod error;
