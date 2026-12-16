@@ -36,7 +36,15 @@ pub enum Part {
     /// Ringkasan hasil kompaksi; menggantikan semua pesan sebelumnya saat dikirim ke model.
     Summary { text: String },
     /// File yang di-tag user dengan `@path`; isinya ikut dikirim ke model, UI hanya menampilkan namanya.
-    File { path: String, content: String },
+    File {
+        path: String,
+        content: String,
+        /// Ditempel/diseret dari luar (bukan file project), jadi isinya tidak bisa dibaca ulang dari disk.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pasted: bool,
+    },
+    /// Gambar yang ditempel; `data` = base64.
+    Image { name: String, media_type: String, data: String },
 }
 
 /// role: "user" | "assistant" | "tool"
@@ -58,7 +66,8 @@ impl ChatMessage {
                 Part::Summary { text } => pieces.push(format!(
                     "[Summary of the earlier conversation; the context was compacted]\n\n{text}"
                 )),
-                Part::File { path, content } => pieces.push(format!("<file path=\"{path}\">\n{content}\n</file>")),
+                Part::File { path, content, .. } => pieces.push(format!("<file path=\"{path}\">\n{content}\n</file>")),
+                Part::Image { name, .. } => pieces.push(format!("[image: {name}]")),
                 _ => {}
             }
         }
@@ -408,7 +417,26 @@ pub fn openai_messages(system: &str, messages: &[ChatMessage]) -> Vec<Value> {
                 }
                 out.push(msg);
             }
-            role => out.push(json!({"role": role, "content": m.joined_text()})),
+            role => {
+                let images: Vec<Value> = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Image { media_type, data, .. } => Some(json!({
+                            "type": "image_url", "image_url": {"url": format!("data:{media_type};base64,{data}")}
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                // Tanpa gambar, `content` tetap string biasa (sebagian gateway hanya menerima itu).
+                let content = if images.is_empty() {
+                    json!(m.joined_text())
+                } else {
+                    let text = vec![json!({"type": "text", "text": m.joined_text()})];
+                    Value::Array([text, images].concat())
+                };
+                out.push(json!({"role": role, "content": content}));
+            }
         }
     }
     out
@@ -437,7 +465,25 @@ pub fn anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
                     _ => None,
                 }).collect::<Vec<_>>()
             }),
-            role => json!({"role": role, "content": m.joined_text()}),
+            role => {
+                let images: Vec<Value> = m
+                    .parts
+                    .iter()
+                    .filter_map(|p| match p {
+                        Part::Image { media_type, data, .. } => Some(json!({
+                            "type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}
+                        })),
+                        _ => None,
+                    })
+                    .collect();
+                if images.is_empty() {
+                    json!({"role": role, "content": m.joined_text()})
+                } else {
+                    let text = vec![json!({"type": "text", "text": m.joined_text()})];
+                    let content = [images, text].concat();
+                    json!({"role": role, "content": content})
+                }
+            }
         })
         .collect()
 }

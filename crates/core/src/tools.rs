@@ -28,6 +28,30 @@ pub struct ToolDef {
 pub fn definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
+            name: "update_plan".into(),
+            description: "Show or update the checklist the user sees for a task with several steps. Send the whole \
+list every time; keep exactly one item in_progress while working. Skip it for simple requests."
+                .into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "One short sentence: what this plan is for"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                            },
+                            "required": ["content", "status"]
+                        }
+                    }
+                },
+                "required": ["items"]
+            }),
+        },
+        ToolDef {
             name: "read".into(),
             description: "Read a text file from the project. Returns lines prefixed with line numbers. \
 Use offset/limit for large files.".into(),
@@ -116,7 +140,7 @@ Requires user permission.".into(),
 
 /// Ringkasan argumen untuk UI / log.
 pub fn is_known(name: &str) -> bool {
-    matches!(name, "read" | "glob" | "grep" | "edit" | "write" | "bash")
+    matches!(name, "read" | "glob" | "grep" | "edit" | "write" | "bash" | "update_plan")
 }
 
 /// Tool yang mengubah sesuatu dan karena itu butuh izin (kecuali mode mengizinkan).
@@ -136,6 +160,15 @@ pub fn is_mutating(name: &str) -> bool {
 
 pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
     let out = match name {
+        "update_plan" => {
+            // Daftarnya sendiri dibaca UI dari argumen tool call; di sini cukup dipastikan bentuknya benar.
+            let items = args["items"].as_array().filter(|i| !i.is_empty()).ok_or_else(|| Error::msg("items is empty"))?;
+            if items.iter().any(|i| !i["content"].is_string() || !i["status"].is_string()) {
+                return Err(Error::msg("every item needs content and status"));
+            }
+            let done = items.iter().filter(|i| i["status"] == "completed").count();
+            format!("Plan updated ({done} of {} done).", items.len())
+        }
         "read" => read(folder, serde_json::from_value(args.clone())?)?,
         "glob" => glob(folder, serde_json::from_value(args.clone())?)?,
         "grep" => grep(folder, serde_json::from_value(args.clone())?)?,
@@ -705,6 +738,7 @@ pub struct ToolInfo {
 pub fn info() -> Vec<ToolInfo> {
     definitions()
         .into_iter()
+        .chain([crate::subagent::definition(), crate::skills::definition()])
         .map(|d| {
             let params = d.schema["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
             ToolInfo {

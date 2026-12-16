@@ -1,0 +1,93 @@
+import type { Message, Part } from './types';
+
+export type Call = Extract<Part, { type: 'tool_call' }>;
+export type Result = Extract<Part, { type: 'tool_result' }>;
+export type Entry = { type: 'call'; call: Call } | { type: 'thinking'; text: string };
+export interface PlanItem { content: string; status: 'pending' | 'in_progress' | 'completed' }
+
+export type Block =
+  | { kind: 'user'; key: string; m: Message }
+  | { kind: 'text'; key: string; text: string }
+  | { kind: 'thinking'; key: string; text: string }
+  | { kind: 'tools'; key: string; entries: Entry[] }
+  | { kind: 'plan'; key: string; title: string; items: PlanItem[] };
+
+/** Susun pesan jadi blok tampilan: tool call berurutan (lintas langkah agent) jadi satu kelompok. */
+export function toBlocks(messages: Message[]): Block[] {
+  const out: Block[] = [];
+  let group: Extract<Block, { kind: 'tools' }> | null = null;
+  let plan: Extract<Block, { kind: 'plan' }> | null = null; // hanya checklist terakhir tiap giliran yang tampil
+  const endTurn = () => {
+    group = null;
+    if (plan) out.push(plan);
+    plan = null;
+  };
+
+  for (const m of messages) {
+    if (m.role === 'tool') continue;
+    if (m.role === 'user') {
+      // ringkasan di tengah giliran (kompaksi) tidak mengakhiri checklist
+      if (m.parts[0]?.type === 'summary') group = null;
+      else endTurn();
+      out.push({ kind: 'user', key: m.id, m });
+      continue;
+    }
+    m.parts.forEach((p, i) => {
+      const key = `${m.id}:${i}`;
+      if (p.type === 'text') {
+        group = null;
+        out.push({ kind: 'text', key, text: p.text });
+      } else if (p.type === 'thinking') {
+        if (group) group.entries.push({ type: 'thinking', text: p.text });
+        else out.push({ kind: 'thinking', key, text: p.text });
+      } else if (p.type === 'tool_call') {
+        const args = typeof p.args === 'object' ? p.args : {};
+        if (p.name === 'update_plan' && Array.isArray(args.items)) {
+          plan = { kind: 'plan', key: `plan:${p.id}`, title: String(args.title ?? ''), items: args.items as PlanItem[] };
+          return;
+        }
+        if (!group) out.push((group = { kind: 'tools', key: `tools:${p.id}`, entries: [] }));
+        group.entries.push({ type: 'call', call: p });
+      }
+    });
+  }
+  endTurn();
+  return out;
+}
+
+const PHRASES: Record<string, [string, string]> = {
+  read: ['read a file', 'read # files'],
+  glob: ['searched files', 'searched # times'],
+  grep: ['searched files', 'searched # times'],
+  edit: ['edited a file', 'made # edits'],
+  write: ['created a file', 'created # files'],
+  bash: ['ran a command', 'ran # commands'],
+  task: ['ran a subagent', 'ran # subagents'],
+  skill: ['loaded a skill', 'loaded # skills'],
+  update_plan: ['updated the plan', 'updated the plan'],
+};
+
+const lines = (v: unknown) => (typeof v === 'string' && v ? v.replace(/\n$/, '').split('\n').length : 0);
+
+/** Ringkasan satu kelompok, mis. "Read 2 files, ran a command" + jumlah baris yang berubah. */
+export function describe(calls: Call[], results: Record<string, Result>) {
+  const counts = new Map<string, number>(); // frasa -> jumlah, sesuai urutan kemunculan
+  let failed = 0, added = 0, removed = 0;
+  for (const c of calls) {
+    const kind = c.name === 'glob' ? 'grep' : c.name.startsWith('mcp__') ? 'mcp' : c.name;
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+    const result = results[c.id];
+    if (result?.isError) failed++;
+    else if (result && typeof c.args === 'object') {
+      if (c.name === 'write') added += lines(c.args.content);
+      if (c.name === 'edit') { added += lines(c.args.new_string); removed += lines(c.args.old_string); }
+    }
+  }
+  const text = [...counts]
+    .map(([kind, n]) => {
+      const [one, many] = PHRASES[kind] ?? ['used a tool', 'used # tools'];
+      return n === 1 ? one : many.replace('#', String(n));
+    })
+    .join(', ');
+  return { text: text.charAt(0).toUpperCase() + text.slice(1), failed, added, removed };
+}

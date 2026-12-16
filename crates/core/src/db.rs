@@ -392,7 +392,7 @@ impl Core {
         Ok(msgs
             .filter(|m| m.role != "tool")
             .map(|mut m| {
-                m.parts.retain(|p| matches!(p, Part::Text { .. } | Part::Summary { .. } | Part::File { .. }));
+                m.parts.retain(|p| matches!(p, Part::Text { .. } | Part::Summary { .. } | Part::File { .. } | Part::Image { .. }));
                 m
             })
             .filter(|m| !m.parts.is_empty())

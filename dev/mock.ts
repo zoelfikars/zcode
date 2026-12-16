@@ -40,6 +40,8 @@ const messages: Record<string, Any[]> = {
   s6: [],
   s1: [
     msg('user', [T('Tambahkan validasi di fungsi `add_provider` supaya base URL kosong ditolak.')]),
+    msg('assistant', [call('p1', 'update_plan', { title: 'Validasi base URL di add_provider.', items: [{ content: 'Cari implementasinya', status: 'completed' }, { content: 'Tambah validasi', status: 'completed' }, { content: 'Jalankan tes', status: 'completed' }] })]),
+    msg('tool', [res('p1', 'Plan updated')]),
     msg('assistant', [T('Saya lihat dulu implementasinya.'), call('c1', 'grep', { pattern: 'fn add_provider', path: 'crates/core/src' })]),
     msg('tool', [res('c1', 'crates/core/src/db.rs:71: pub fn add_provider(&self, name: &str, kind: Kind, base_url: &str, api_key: &str) -> Result<Provider> {')]),
     msg('assistant', [call('c2', 'read', { path: 'crates/core/src/db.rs', offset: 71, limit: 8 })]),
@@ -73,6 +75,7 @@ const termCh: Record<string, Any> = {};
 let pendingResolve: ((d: string) => void) | null = null;
 
 let mcpServers: Any[] = [];
+let mockSkills: Any[] = [];
 const emit = (ch: Any, e: Any) => ch.onmessage?.(e);
 async function streamText(ch: Any, text: string) {
   for (const w of text.match(/\S+\s*/g) ?? []) { emit(ch, { type: 'delta', text: w }); await sleep(25); }
@@ -81,7 +84,7 @@ async function streamText(ch: Any, text: string) {
 async function sendMessage(a: Any) {
   const s = sessions.find((x) => x.id === a.sessionId)!;
   const ch = a.onEvent;
-  const um = msg('user', [T(a.text), ...(a.attachments ?? []).map((p: string) => ({ type: 'file', path: p, content: '…' }))]);
+  const um = msg('user', [T(a.text), ...(a.pasted ?? []).map((p: Any) => (p.type === 'image' ? p : { type: 'file', path: p.name, content: p.content, pasted: true })), ...(a.attachments ?? []).map((p: string) => ({ type: 'file', path: p, content: '…' }))]);
   messages[s.id].push(um);
   emit(ch, { type: 'saved', message: um });
   await sleep(300);
@@ -182,6 +185,8 @@ const handlers: Record<string, (a: Any) => Any> = {
   mcp_connect: (a) => mcpServers.find((s) => s.id === a.id),
   mcp_set_enabled: (a) => { mcpServers = mcpServers.map((s) => (s.id === a.id ? { ...s, enabled: a.enabled } : s)); },
   mcp_remove: (a) => { mcpServers = mcpServers.filter((s) => s.id !== a.id); },
+  list_skills: () => mockSkills,
+  create_skill: (a) => { mockSkills = [...mockSkills, { name: a.name, description: a.description, scope: a.scope, path: `${a.folder}\\.zcode\\skills\\${a.name}\\SKILL.md` }]; return ''; },
   list_tools: () => [
     { name: 'read', description: 'Read a text file from the project.', needsPermission: false, params: ['path', 'offset', 'limit'] },
     { name: 'edit', description: 'Replace text in a file.', needsPermission: true, params: ['path', 'old_string', 'new_string', 'replace_all'] },

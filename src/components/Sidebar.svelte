@@ -76,11 +76,13 @@
         <button class="icon-btn" title="New project session" onclick={() => store.newSession('project')}><Icon name="plus" size={14} /></button>
       </div>
       {#each groups as g (g.folder)}
-        <button class="ghead" onclick={() => (collapsed[g.folder] = !collapsed[g.folder])} title={g.folder || 'No folder selected yet'}>
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+        <span class="ghead gtitle trunc" onclick={() => (collapsed[g.folder] = !collapsed[g.folder])} title={g.folder || 'No folder selected yet'}>
           <Icon name="folder" size={13} />
           <span class="trunc">{g.folder ? base(g.folder) : 'No folder yet'}</span>
           <span class="chev" class:closed={collapsed[g.folder]}><Icon name="down" size={12} /></span>
-        </button>
+          {#if g.folder}<button class="icon-btn" title="New session in this folder" onclick={(e) => { e.stopPropagation(); store.newSessionIn(g.folder); }}><Icon name="plus" size={13} /></button>{/if}
+        </span>
         {#if !collapsed[g.folder]}
           {#each g.items as s (s.id)}{@render row(s)}{/each}
         {/if}

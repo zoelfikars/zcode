@@ -55,6 +55,19 @@ fn reply(body: &str) -> String {
             r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
         ]);
     }
+    if text.contains("delegasikan") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"task","arguments":"{\"description\":\"cari rahasia\",\"prompt\":\"SUB-CARI isi notes\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":70,"completion_tokens":9}}"#,
+        ]);
+    }
+    if text.contains("SUB-CARI") {
+        // subagent mencoba menulis (harus ditolak) sekaligus memuat skill
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"s1","function":{"name":"write","arguments":"{\"path\":\"nakal.txt\",\"content\":\"x\"}"}},{"index":1,"id":"s2","function":{"name":"skill","arguments":"{\"name\":\"zz-uji-skill\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":5}}"#,
+        ]);
+    }
     if text.contains("tulis file") {
         return sse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","function":{"name":"write","arguments":"{\"path\":\"out.txt\","}}]}}]}"#,
@@ -687,5 +700,72 @@ async fn mcp_tools_from_command_and_url_ask_permission() {
         e.core.remove_mcp(&id).unwrap();
     }
     assert!(e.core.list_mcp().unwrap().is_empty());
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn skills_are_listed_and_subagent_is_read_only() {
+    let e = setup("sub").await;
+    let dir = e.project.join(".zcode").join("skills").join("zz-uji-skill");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), "---\ndescription: DESKRIPSI-SKILL\n---\nISI-SKILL").unwrap();
+    e.core.set_session_permission(&e.s.id, "bypass").unwrap(); // pun begitu subagent tetap read-only
+
+    let evs = e.turn("delegasikan ini").await;
+    no_error(&evs);
+    assert_eq!(count_perm(&evs), 0);
+    assert!(!e.project.join("nakal.txt").exists());
+    assert!(statuses(&evs).iter().any(|s| s.contains("Subagent: cari rahasia")), "{:?}", statuses(&evs));
+
+    let bodies = e.bodies.lock().unwrap().clone();
+    let parsed: Vec<Value> = bodies.iter().map(|b| serde_json::from_str(b).unwrap()).collect();
+    // giliran utama: skill tercantum (tanpa isinya) dan kedua tool baru ditawarkan
+    let first = parsed[0].to_string();
+    assert!(first.contains("DESKRIPSI-SKILL") && !first.contains("ISI-SKILL"));
+    assert!(parsed[0]["tools"].to_string().contains("\"task\""));
+    // subagent: context baru, tanpa tool pengubah, dan menerima hasil toolnya
+    let sub = &parsed[1];
+    assert_eq!(sub["messages"].as_array().unwrap().len(), 2);
+    let offered = sub["tools"].to_string();
+    assert!(offered.contains("\"grep\"") && !offered.contains("\"write\"") && !offered.contains("\"task\""));
+    let back = parsed[2].to_string();
+    assert!(back.contains("not available to a subagent") && back.contains("ISI-SKILL"));
+    // hanya laporan yang masuk percakapan utama
+    let msgs = e.core.get_messages(&e.s.id).unwrap();
+    let report = msgs.iter().rev().find(|m| m.role == "tool").unwrap();
+    assert!(report.parts[0]["content"].as_str().unwrap().starts_with("Selesai."));
+    assert!(!serde_json::to_string(&report.parts).unwrap().contains("ISI-SKILL"));
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn pasted_image_and_text_reach_the_model_and_survive_history() {
+    use zcode_core::paste::Pasted;
+    let e = setup("paste").await;
+    let items = [
+        Pasted::Image { name: "layar.png".into(), media_type: "image/png".into(), data: "aGFsbw==".into() },
+        Pasted::Text { name: "cat\"<x>.txt".into(), content: "ISI-TEMPEL".into() },
+    ];
+    // teks boleh kosong kalau ada lampiran
+    let mut evs = vec![];
+    e.core.run_turn_with(&e.s.id, "", &[], &items, &Notify::new(), |ev| evs.push(ev)).await.unwrap();
+    no_error(&evs);
+
+    let body: Value = serde_json::from_str(e.bodies.lock().unwrap().last().unwrap()).unwrap();
+    let content = body["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+    assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,aGFsbw==");
+    let text = content[0]["text"].as_str().unwrap();
+    assert!(text.contains("<file path=\"catx.txt\">") && text.contains("ISI-TEMPEL"), "{text}");
+    let saved = e.core.get_messages(&e.s.id).unwrap().remove(0);
+    assert_eq!(saved.parts.iter().find(|p| p["type"] == "file").unwrap()["pasted"], true);
+
+    // tetap terkirim di giliran berikutnya
+    no_error(&e.turn("lanjut").await);
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("data:image/png;base64,aGFsbw=="));
+
+    let bad = [Pasted::Image { name: "x".into(), media_type: "image/svg+xml".into(), data: "aGk=".into() }];
+    let mut evs = vec![];
+    e.core.run_turn_with(&e.s.id, "a", &[], &bad, &Notify::new(), |ev| evs.push(ev)).await.unwrap();
+    assert!(evs.iter().any(|ev| matches!(ev, TurnEvent::Error { .. })));
     e.cleanup();
 }

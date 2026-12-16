@@ -42,6 +42,12 @@ export const COMMANDS: Command[] = [
     run: () => { store.commandsDialog = 'create'; },
   },
   {
+    name: 'skills',
+    description: 'Teach the model how to do a task (view, or create a skill)',
+    kinds: ['project'],
+    run: () => { store.showSkills = true; },
+  },
+  {
     name: 'mcp',
     description: 'Add MCP servers (extra tools for the model)',
     kinds: ['project'],

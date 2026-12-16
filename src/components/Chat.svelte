@@ -4,11 +4,14 @@
   import { store } from '../lib/store.svelte';
   import type { Message, Part } from '../lib/types';
   import Composer from './Composer.svelte';
+  import Avatar from './Avatar.svelte';
   import Icon from './Icon.svelte';
   import Markdown from './Markdown.svelte';
   import PermissionCard from './PermissionCard.svelte';
   import Thinking from './Thinking.svelte';
-  import ToolCard from './ToolCard.svelte';
+  import PlanCard from './PlanCard.svelte';
+  import ToolGroup from './ToolGroup.svelte';
+  import { toBlocks } from '../lib/blocks';
 
   let scroller: HTMLDivElement | undefined = $state();
   let stick = true;
@@ -23,6 +26,8 @@
       if (msg.role === 'tool') for (const p of msg.parts) if (p.type === 'tool_result') m[p.id] = p;
     return m;
   });
+
+  const blocks = $derived(toBlocks(store.messages));
 
   function onScroll() {
     if (!scroller) return;
@@ -62,12 +67,15 @@
   const lastPrompt = $derived(store.messages.filter((m) => m.role === 'user' && m.parts[0]?.type !== 'summary').at(-1));
 
   // ---- edit pesan sendiri ----
-  let editing = $state<{ id: string; text: string } | null>(null);
+  let editing = $state<{ id: string; text: string; removed: number[] } | null>(null);
+  const isPasted = (p: Part) => p.type === 'image' || (p.type === 'file' && !!p.pasted);
   $effect(() => { store.activeId; editing = null; });
 
   async function saveEdit(m: Message) {
     if (!editing) return;
-    if (await store.editMessage(m, editing.text)) editing = null;
+    const removed = editing.removed;
+    const kept = { ...m, parts: m.parts.filter((_, i) => !removed.includes(i)) };
+    if (await store.editMessage(kept, editing.text)) editing = null;
   }
 
   function onEditKey(e: KeyboardEvent, m: Message) {
@@ -75,7 +83,6 @@
     else if (e.key === 'Escape') editing = null;
   }
 
-  const answerText = (parts: Part[]) => parts.flatMap((p) => (p.type === 'text' ? [p.text] : [])).join('\n\n');
 </script>
 
 <svelte:document onmouseup={() => setTimeout(onSelect)} onkeyup={(e) => e.shiftKey && onSelect()} />
@@ -85,7 +92,9 @@
 
     <div class="msgs" bind:this={scroller} onscroll={onScroll}>
       <div class="col">
-        {#each store.messages as m (m.id)}
+        {#each blocks as block (block.key)}
+          {#if block.kind === 'user'}
+          {@const m = block.m}
           {#if m.role === 'user' && m.parts[0]?.type === 'summary'}
             <details class="compacted">
               <summary><Icon name="compact" size={13} /> Conversation compacted <span class="muted">— earlier messages are summarized</span></summary>
@@ -96,41 +105,57 @@
               <div class="ubox editbox">
                 <!-- svelte-ignore a11y_autofocus -->
                 <textarea autofocus bind:value={editing.text} onkeydown={(e) => onEditKey(e, m)} aria-label="Edit message"></textarea>
+                <div class="chips">
+                  {#each m.parts as p, i}
+                    {#if isPasted(p) && !editing.removed.includes(i)}
+                      <span class="pchip">
+                        {#if p.type === 'image'}<img src="data:{p.mediaType};base64,{p.data}" alt={p.name} />
+                        {:else if p.type === 'file'}<Icon name="file" size={13} /> <span class="trunc">{p.path}</span>{/if}
+                        <button aria-label="Remove attachment" onclick={() => editing?.removed.push(i)}>✕</button>
+                      </span>
+                    {/if}
+                  {/each}
+                </div>
                 <div class="erow">
                   <button onclick={() => (editing = null)}>Cancel</button>
-                  <button class="primary" disabled={!editing.text.trim() || store.busy} onclick={() => saveEdit(m)}>Send</button>
+                  <button class="primary" disabled={(!editing.text.trim() && !m.parts.some((p, i) => isPasted(p) && !editing?.removed.includes(i))) || store.busy} onclick={() => saveEdit(m)}>Send</button>
                 </div>
               </div>
             </div>
           {:else if m.role === 'user'}
             <div class="msg user">
-              <div class="ubox">
-                {#each splitQuotes(m.text) as s}{#if s.quote}<blockquote class="uquote">{s.text}</blockquote>{:else}<div>{s.text}</div>{/if}{/each}
-                {#each m.parts as p}{#if p.type === 'file'}<span class="ftag" title={p.path}><Icon name="file" size={12} /> {base(p.path)}</span>{/if}{/each}
-              </div>
-              <div class="mact">
-                <button title="Edit and resend; later messages are removed" disabled={store.busy}
-                  onclick={() => (editing = { id: m.id, text: m.text })}><Icon name="pencil" size={13} /> Edit</button>
-                <button title="Quote this message" onclick={() => store.quote(m.text)}><Icon name="quote" size={13} /> Quote</button>
-              </div>
-            </div>
-          {:else if m.role === 'assistant'}
-            <div class="msg assistant">
-              {#each m.parts as p}
-                {#if p.type === 'thinking'}
-                  <Thinking text={p.text} />
-                {:else if p.type === 'text'}
-                  <Markdown text={p.text} />
-                {:else if p.type === 'tool_call'}
-                  <ToolCard call={p} result={results[p.id]} pending={store.busy} awaiting={store.pending?.toolCallId === p.id} />
-                {/if}
-              {/each}
-              {#if answerText(m.parts)}
-                <div class="mact">
-                  <button title="Quote this answer" onclick={() => store.quote(answerText(m.parts))}><Icon name="quote" size={13} /> Quote</button>
+              <Avatar role="user" />
+              <div class="ucol">
+                <div class="mrow">
+                  <div class="ubox">
+                    {#each splitQuotes(m.text) as s}{#if s.quote}<blockquote class="uquote">{s.text}</blockquote>{:else}<div>{s.text}</div>{/if}{/each}
+                    {#each m.parts as p}{#if p.type === 'file'}<span class="ftag" title={p.path}><Icon name="file" size={12} /> {base(p.path)}</span>{:else if p.type === 'image'}<img class="uimg" src="data:{p.mediaType};base64,{p.data}" alt={p.name} title={p.name} />{/if}{/each}
+                  </div>
                 </div>
-              {/if}
+                <div class="mact">
+                  <button title="Edit and resend; later messages are removed" disabled={store.busy}
+                    onclick={() => (editing = { id: m.id, text: m.text, removed: [] })}><Icon name="pencil" size={13} /> Edit</button>
+                  <button title="Quote this message" onclick={() => store.quote(m.text)}><Icon name="quote" size={13} /> Quote</button>
+                </div>
+              </div>
             </div>
+          {/if}
+          {:else if block.kind === 'text'}
+            <div class="msg assistant">
+              <Avatar role="assistant" />
+              <div class="abody">
+                <Markdown text={block.text} />
+                <div class="mact">
+                  <button title="Quote this answer" onclick={() => store.quote(block.text)}><Icon name="quote" size={13} /> Quote</button>
+                </div>
+              </div>
+            </div>
+          {:else if block.kind === 'thinking'}
+            <div class="msg assistant step"><Avatar role="assistant" /><div class="abody"><Thinking text={block.text} /></div></div>
+          {:else if block.kind === 'tools'}
+            <div class="msg assistant step"><Avatar role="assistant" /><div class="abody"><ToolGroup entries={block.entries} {results} /></div></div>
+          {:else}
+            <div class="msg assistant"><Avatar role="assistant" /><div class="abody"><PlanCard title={block.title} items={block.items} live={store.busy} /></div></div>
           {/if}
         {/each}
 
@@ -143,11 +168,14 @@
 
         {#if store.busy}
           <div class="msg assistant">
-            {#if store.liveThinking}<Thinking text={store.liveThinking} live={!store.draft && !store.pending} />{/if}
-            {#if store.draft}<Markdown text={store.draft} streaming />{/if}
-            {#if !store.pending && !store.draft && !store.liveThinking}
-              <div class="working"><span class="spin"></span> {store.statusText || 'Working…'}</div>
-            {/if}
+            <Avatar role="assistant" />
+            <div class="abody">
+              {#if store.liveThinking}<Thinking text={store.liveThinking} live={!store.draft && !store.pending} />{/if}
+              {#if store.draft}<Markdown text={store.draft} streaming />{/if}
+              {#if !store.pending && !store.draft && !store.liveThinking}
+                <div class="working"><span class="spin"></span> {store.statusText || 'Working…'}</div>
+              {/if}
+            </div>
           </div>
         {/if}
         <PermissionCard />

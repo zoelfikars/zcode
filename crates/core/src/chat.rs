@@ -1,6 +1,9 @@
 //! Satu giliran chat = loop agent: stream jawaban, kalau model memanggil tool maka (minta izin lalu)
 //! jalankan, kirim hasilnya balik, ulangi sampai model selesai, dibatalkan, atau kena batas langkah.
 
+use crate::skills;
+use crate::subagent::{self, Job};
+use crate::paste::{self, Pasted};
 use crate::retry::{self, Attempt, Failure, Request};
 use crate::context::{estimate_tokens, DEFAULT_WINDOW};
 use crate::db::{new_id, Core};
@@ -65,7 +68,7 @@ const TOOLS_PROMPT: &str = "You can work on the project with these tools: read, 
 edit, write, bash (they change things and may require the user's permission). Paths are relative to the working directory. \
 Prefer grep/glob to find things instead of guessing paths, and read a file before editing it. \
 Prefer edit over rewriting a whole file with write. If the user denies an action, do not retry it; \
-explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive.";
+explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive. For work with several steps, keep a short checklist with update_plan.";
 
 const CHAT_PROMPT: &str = "You are zcode, a helpful AI assistant. Answer concisely and use Markdown for formatting.";
 
@@ -110,7 +113,8 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
         .iter()
         .map(|p| match p {
             Part::Text { text } | Part::Summary { text } => estimate_tokens(text),
-            Part::File { path, content } => estimate_tokens(path) + estimate_tokens(content),
+            Part::File { path, content, .. } => estimate_tokens(path) + estimate_tokens(content),
+            Part::Image { .. } => 1500, // perkiraan kasar; angka pastinya datang dari usage provider
             Part::ToolCall { name, args, .. } => estimate_tokens(name) + estimate_tokens(&args.to_string()),
             Part::ToolResult { content, .. } => estimate_tokens(content),
             Part::Thinking { .. } => 0,
@@ -120,7 +124,8 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
 
 fn tools_tokens() -> u32 {
     tools::definitions()
-        .iter()
+        .into_iter()
+        .chain([subagent::definition(), skills::definition()])
         .map(|t| estimate_tokens(&t.name) + estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string()))
         .sum()
 }
@@ -133,7 +138,7 @@ pub(crate) struct Conn {
     pub provider_id: String,
 }
 
-async fn exec_tool(folder: &Path, c: &ToolCall, cancel: &Notify) -> (String, bool, bool) {
+pub(crate) async fn exec_tool(folder: &Path, c: &ToolCall, cancel: &Notify) -> (String, bool, bool) {
     if c.name == "bash" {
         let o = tools::run_bash(folder, &c.args, cancel).await;
         return (o.text, o.is_error, o.cancelled);
@@ -240,9 +245,22 @@ impl Core {
         text: &str,
         attachments: &[String],
         cancel: &Notify,
+        emit: impl FnMut(TurnEvent) + Send,
+    ) -> Result<()> {
+        self.run_turn_with(session_id, text, attachments, &[], cancel, emit).await
+    }
+
+    /// Seperti `run_turn`, plus gambar / file teks yang ditempel user.
+    pub async fn run_turn_with(
+        &self,
+        session_id: &str,
+        text: &str,
+        attachments: &[String],
+        pasted: &[Pasted],
+        cancel: &Notify,
         mut emit: impl FnMut(TurnEvent) + Send,
     ) -> Result<()> {
-        match self.run_turn_inner(session_id, text, attachments, cancel, &mut emit).await {
+        match self.run_turn_inner(session_id, text, attachments, pasted, cancel, &mut emit).await {
             Ok(()) => emit(TurnEvent::Done),
             Err(e) => emit(TurnEvent::Error { message: e.to_string() }),
         }
@@ -254,13 +272,15 @@ impl Core {
         session_id: &str,
         text: &str,
         attachments: &[String],
+        pasted: &[Pasted],
         cancel: &Notify,
         emit: &mut (impl FnMut(TurnEvent) + Send),
     ) -> Result<()> {
         let text = text.trim();
-        if text.is_empty() {
+        if text.is_empty() && pasted.is_empty() {
             return Err(Error::msg("pesan kosong"));
         }
+        let pasted = paste::parts(pasted)?;
         let session = self.get_session(session_id)?;
         let plan = session.permission == "plan";
         let project = session.kind == "project";
@@ -289,12 +309,14 @@ impl Core {
         for a in attachments {
             let (path, content) = tools::read_attachment(Path::new(&session.folder), a)?;
             if seen.insert(path.clone()) {
-                user_parts.push(Part::File { path, content });
+                user_parts.push(Part::File { path, content, pasted: false });
             }
         }
+        user_parts.extend(pasted);
         self.save(session_id, "user", &user_parts, emit)?;
         if session.title == "New chat" {
-            let t: String = text.lines().next().unwrap_or(text).chars().take(48).collect();
+            let first = text.lines().next().filter(|l| !l.is_empty());
+            let t: String = first.unwrap_or("Attachment").chars().take(48).collect();
             self.rename_session(session_id, &t)?;
         }
 
@@ -315,7 +337,15 @@ impl Core {
             schema: d.schema.clone(),
         }));
         let files = if project { instructions::load(Path::new(&session.folder)) } else { vec![] };
-        let system = build_system_with(project.then_some(session.folder.as_str()), &files, tools_on, plan);
+        let skills = if tools_on { skills::list(Some(Path::new(&session.folder))) } else { vec![] };
+        let mut system = build_system_with(project.then_some(session.folder.as_str()), &files, tools_on, plan);
+        system.push_str(&skills::prompt(&skills));
+        if tools_on {
+            defs.push(subagent::definition());
+            if !skills.is_empty() {
+                defs.push(skills::definition());
+            }
+        }
         let folder = PathBuf::from(&session.folder);
 
         let mut compactions = 0;
@@ -435,6 +465,22 @@ to do and ask how to proceed."
                                 .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
                             let (out, is_error, was_cancelled) = if call.name.starts_with("mcp__") {
                                 mcp.call(&call.name, &call.args, cancel).await
+                            } else if call.name == "skill" && tools_on {
+                                match skills::run(&skills, &call.args) {
+                                    Ok(text) => (text, false, false),
+                                    Err(e) => (format!("Error: {e}"), true, false),
+                                }
+                            } else if call.name == "task" && tools_on {
+                                let job = Job {
+                                    kind: c.kind,
+                                    base: &c.base,
+                                    key: &c.key,
+                                    model: &c.model,
+                                    window,
+                                    folder: &folder,
+                                    skills: &skills,
+                                };
+                                self.run_subagent(job, &call.args, cancel, emit).await
                             } else {
                                 exec_tool(&folder, &call, cancel).await
                             };
@@ -497,6 +543,8 @@ to do and ask how to proceed."
             .collect();
         let instruction_tokens: u32 = info.iter().map(|i| i.tokens).sum();
         let system_tokens = estimate_tokens(&build_system_with(project.then_some(s.folder.as_str()), &[], tools_on, s.permission == "plan"));
+        let skills = if tools_on { skills::list(Some(Path::new(&s.folder))) } else { vec![] };
+        let system_tokens = system_tokens + if skills.is_empty() { 0 } else { estimate_tokens(&skills::prompt(&skills)) };
         let tool_tokens = if tools_on { tools_tokens() + self.mcp_tool_tokens() } else { 0 };
         let message_tokens: u32 = self.history(session_id, tools_on)?.iter().map(message_tokens).sum();
         let estimated = system_tokens + instruction_tokens + tool_tokens + message_tokens;

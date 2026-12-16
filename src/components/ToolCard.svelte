@@ -10,11 +10,12 @@
     result,
     pending = false,
     awaiting = false,
-  }: { call: Call; result?: Result; pending?: boolean; awaiting?: boolean } = $props();
+    grouped = false,
+  }: { call: Call; result?: Result; pending?: boolean; awaiting?: boolean; grouped?: boolean } = $props();
 
   const MAX = 6000;
-  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', bash: 'Run' };
-  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', bash: 'terminal' };
+  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', bash: 'Run', task: 'Subagent', skill: 'Skill' };
+  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', bash: 'terminal', task: 'search', skill: 'file' };
 
   const a = $derived((typeof call.args === 'object' && call.args ? call.args : {}) as Record<string, any>);
   const summary = $derived.by(() => {
@@ -22,6 +23,8 @@
       case 'bash': return String(a.command ?? '').split('\n')[0];
       case 'grep': return `${a.pattern ?? ''}${a.path ? ` in ${a.path}` : ''}`;
       case 'glob': return String(a.pattern ?? '');
+      case 'task': return String(a.description ?? String(a.prompt ?? '').split('\n')[0]);
+      case 'skill': return `${a.name ?? ''}${a.file ? ` / ${a.file}` : ''}`;
       case 'read': return `${a.path ?? ''}${a.offset ? `:${a.offset}` : ''}`;
       default: return call.name.startsWith('mcp__') ? JSON.stringify(a) : String(a.path ?? '');
     }
@@ -34,7 +37,7 @@
   const showsDiff = $derived((call.name === 'edit' || call.name === 'write') && !denied);
 </script>
 
-<details class="tool {state}" open={showsDiff && state !== 'idle' && !awaiting}>
+<details class="tool {state}" open={!grouped && showsDiff && state !== 'idle' && !awaiting}>
   <summary>
     <span class="ti">
       {#if state === 'run'}<span class="spin"></span>
