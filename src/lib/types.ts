@@ -1,14 +1,24 @@
+export type SessionKind = 'project' | 'chat';
+export interface ToolInfo { name: string; description: string; needsPermission: boolean; params: string[] }
+export interface DirEntry { name: string; path: string; dir: boolean }
+export type TermEvent =
+  | { type: 'output'; data: string }
+  | { type: 'exit'; code: number };
+export interface Change { path: string; oldPath: string | null; status: string; staged: boolean }
+export interface Commit { hash: string; parents: string[]; author: string; time: number; refs: string[]; subject: string }
+export interface RewindPreview { files: { path: string; action: 'restore' | 'delete'; changedSince: boolean }[]; commands: number }
 export type PermissionMode = 'ask' | 'accept_edits' | 'bypass';
 export type Kind = 'openai' | 'anthropic';
 
 export interface Provider { id: string; name: string; kind: Kind; baseUrl: string; hasKey: boolean }
 export interface Model { providerId: string; id: string; contextWindow: number; contextSource: 'api' | 'table' | 'default' | 'manual' }
-export interface Session { id: string; title: string; folder: string; providerId: string | null; model: string | null; createdAt: number; updatedAt: number; tools: boolean; permission: PermissionMode }
+export interface Session { id: string; title: string; folder: string; providerId: string | null; model: string | null; createdAt: number; updatedAt: number; kind: SessionKind; permission: PermissionMode }
 export type Part =
   | { type: 'text'; text: string }
   | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> | string }
   | { type: 'tool_result'; id: string; content: string; isError: boolean }
-  | { type: 'summary'; text: string };
+  | { type: 'summary'; text: string }
+  | { type: 'file'; path: string; content: string };
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool'; text: string; parts: Part[]; createdAt: number }
 export interface InstructionInfo { path: string; scope: 'global' | 'project'; tokens: number }
 export interface ContextUsage {

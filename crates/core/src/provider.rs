@@ -33,6 +33,8 @@ pub enum Part {
     },
     /// Ringkasan hasil kompaksi; menggantikan semua pesan sebelumnya saat dikirim ke model.
     Summary { text: String },
+    /// File yang di-tag user dengan `@path`; isinya ikut dikirim ke model, UI hanya menampilkan namanya.
+    File { path: String, content: String },
 }
 
 /// role: "user" | "assistant" | "tool"
@@ -47,16 +49,18 @@ impl ChatMessage {
         Self { role: role.into(), parts: vec![Part::Text { text: text.into() }] }
     }
     pub fn joined_text(&self) -> String {
-        self.parts
-            .iter()
-            .filter_map(|p| match p {
-                Part::Text { text } => Some(text.clone()),
-                Part::Summary { text } => Some(format!(
+        let mut pieces: Vec<String> = Vec::new();
+        for p in &self.parts {
+            match p {
+                Part::Text { text } => pieces.push(text.clone()),
+                Part::Summary { text } => pieces.push(format!(
                     "[Summary of the earlier conversation; the context was compacted]\n\n{text}"
                 )),
-                _ => None,
-            })
-            .collect()
+                Part::File { path, content } => pieces.push(format!("<file path=\"{path}\">\n{content}\n</file>")),
+                _ => {}
+            }
+        }
+        pieces.join("\n\n")
     }
 }
 

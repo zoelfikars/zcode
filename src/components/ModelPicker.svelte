@@ -50,7 +50,7 @@
         {:else}
           <div class="empty-note">
             No models.
-            <button class="link" onclick={() => { open = false; store.showProviders = true; }}>Add a provider</button>
+            <button class="link" onclick={() => { open = false; store.showSettings = true; }}>Add a provider</button>
           </div>
         {/each}
       </div>

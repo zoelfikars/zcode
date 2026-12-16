@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, TurnEvent } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -19,20 +19,42 @@ export const api = {
     invoke<void>('set_model_window', { providerId, model, window }),
 
   listSessions: () => invoke<Session[]>('list_sessions'),
-  createSession: (folder: string, providerId: string | null, model: string | null) =>
-    invoke<Session>('create_session', { folder, providerId, model }),
+  createSession: (kind: SessionKind, folder: string | null, providerId: string | null, model: string | null) =>
+    invoke<Session>('create_session', { kind, folder, providerId, model }),
+  setSessionFolder: (id: string, folder: string) => invoke<void>('set_session_folder', { id, folder }),
+  listProjectFiles: (folder: string) => invoke<string[]>('list_project_files', { folder }),
+  listDir: (folder: string, path: string) => invoke<DirEntry[]>('list_dir', { folder, path }),
+  previewFile: (folder: string, path: string) => invoke<string>('preview_file', { folder, path }),
+  termOpen: (id: string, folder: string, cols: number, rows: number, on: (e: TermEvent) => void) => {
+    const onEvent = new Channel<TermEvent>();
+    onEvent.onmessage = on;
+    return invoke<void>('term_open', { id, folder, cols, rows, onEvent });
+  },
+  termWrite: (id: string, data: string) => invoke<void>('term_write', { id, data }),
+  termResize: (id: string, cols: number, rows: number) => invoke<void>('term_resize', { id, cols, rows }),
+  termClose: (id: string) => invoke<void>('term_close', { id }),
+  gitStatus: (folder: string) => invoke<Change[]>('git_status', { folder }),
+  gitDiff: (folder: string, path: string, oldPath: string | null, untracked: boolean) =>
+    invoke<string>('git_diff', { folder, path, oldPath, untracked }),
+  gitLog: (folder: string, limit: number) => invoke<Commit[]>('git_log', { folder, limit }),
+  gitShow: (folder: string, hash: string) => invoke<string>('git_show', { folder, hash }),
+  rewindPreview: (sessionId: string, messageId: string) => invoke<RewindPreview>('rewind_preview', { sessionId, messageId }),
+  rewind: (sessionId: string, messageId: string, restoreFiles: boolean) =>
+    invoke<void>('rewind', { sessionId, messageId, restoreFiles }),
+  listTools: () => invoke<ToolInfo[]>('list_tools'),
+  getSetting: (key: string) => invoke<string | null>('get_setting', { key }),
+  setSetting: (key: string, value: string) => invoke<void>('set_setting', { key, value }),
   renameSession: (id: string, title: string) => invoke<void>('rename_session', { id, title }),
   deleteSession: (id: string) => invoke<void>('delete_session', { id }),
   setSessionModel: (id: string, providerId: string, model: string) =>
     invoke<void>('set_session_model', { id, providerId, model }),
-  setSessionTools: (id: string, enabled: boolean) => invoke<void>('set_session_tools', { id, enabled }),
   setSessionPermission: (id: string, mode: PermissionMode) => invoke<void>('set_session_permission', { id, mode }),
   getMessages: (sessionId: string) => invoke<Message[]>('get_messages', { sessionId }),
   contextUsage: (sessionId: string) => invoke<ContextUsage>('context_usage', { sessionId }),
   gitBranch: (folder: string) => invoke<string | null>('git_branch', { folder }),
 
-  sendMessage: (sessionId: string, text: string, on: (e: TurnEvent) => void) =>
-    stream('send_message', { sessionId, text }, on),
+  sendMessage: (sessionId: string, text: string, attachments: string[], on: (e: TurnEvent) => void) =>
+    stream('send_message', { sessionId, text, attachments }, on),
   compact: (sessionId: string, on: (e: TurnEvent) => void) => stream('compact_session', { sessionId }, on),
   stop: (sessionId: string) => invoke<void>('stop_generation', { sessionId }),
   respondPermission: (requestId: string, decision: 'allow' | 'always' | 'deny') =>

@@ -117,7 +117,7 @@ async fn setup(tag: &str) -> Env {
     let core = Core::open(&tmp.join("test.db")).unwrap();
     let p = core.add_provider("mock", Kind::OpenAi, &format!("http://127.0.0.1:{port}/v1/"), "test-key").unwrap();
     core.refresh_models(&p.id).await.unwrap();
-    let s = core.create_session(project.to_str().unwrap(), Some(&p.id), Some("alpha-1")).unwrap();
+    let s = core.create_session("project", project.to_str(), Some(&p.id), Some("alpha-1")).unwrap();
     Env { core, p, s, tmp, project, bodies }
 }
 
@@ -129,9 +129,9 @@ impl Env {
     }
 
     /// Jalankan satu giliran; `on_perm` menjawab tiap permintaan izin. Mengembalikan semua event.
-    async fn turn_with(&self, text: &str, on_perm: impl Fn(&Core, &str) -> Option<Decision> + Send, cancel: Arc<Notify>) -> Vec<TurnEvent> {
+    async fn turn_att(&self, text: &str, atts: &[String], on_perm: impl Fn(&Core, &str) -> Option<Decision> + Send, cancel: Arc<Notify>) -> Vec<TurnEvent> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
-        let run = self.core.run_turn(&self.s.id, text, &cancel, move |e| { let _ = tx.send(e); });
+        let run = self.core.run_turn(&self.s.id, text, atts, &cancel, move |e| { let _ = tx.send(e); });
         let collect = async {
             let mut all = vec![];
             while let Some(ev) = rx.recv().await {
@@ -146,6 +146,10 @@ impl Env {
         };
         let (_, all) = tokio::join!(run, collect);
         all
+    }
+
+    async fn turn_with(&self, text: &str, on_perm: impl Fn(&Core, &str) -> Option<Decision> + Send, cancel: Arc<Notify>) -> Vec<TurnEvent> {
+        self.turn_att(text, &[], on_perm, cancel).await
     }
 
     async fn turn(&self, text: &str) -> Vec<TurnEvent> {
@@ -169,7 +173,7 @@ async fn full_flow() {
     assert_eq!((alpha.context_window, alpha.context_source.as_str()), (32000, "api"));
     let claude = models.iter().find(|m| m.id == "claude-sonnet-x").unwrap();
     assert_eq!((claude.context_window, claude.context_source.as_str()), (200_000, "table"));
-    assert!(e.s.tools && e.s.permission == "ask");
+    assert!(e.s.kind == "project" && e.s.permission == "ask");
 
     let before = core.context_usage(&e.s.id).unwrap();
     assert!(!before.exact && before.window == 32000 && before.instruction_tokens > 0 && before.tool_tokens > 0);
@@ -197,14 +201,14 @@ async fn full_flow() {
     assert_eq!(core.context_usage(&e.s.id).unwrap().used, 96);
 
     // tools dimatikan: tidak ada `tools` di request, riwayat tool tidak dikirim
-    core.set_session_tools(&e.s.id, false).unwrap();
+    core.set_setting("tools", "false").unwrap();
     let n = e.bodies.lock().unwrap().len();
     e.turn("tanpa tool").await;
     {
         let b = e.bodies.lock().unwrap();
         assert!(!b[n].contains("\"tools\"") && !b[n].contains("tool_call_id") && !b[n].contains("\"tool_calls\""));
     }
-    core.set_session_tools(&e.s.id, true).unwrap();
+    core.set_setting("tools", "true").unwrap();
 
     // override manual bertahan setelah refresh
     core.set_model_window(&e.p.id, "alpha-1", 64000).unwrap();
@@ -316,5 +320,140 @@ async fn compaction_manual_and_auto() {
     let pos_summary = evs.iter().position(|e| matches!(e, TurnEvent::Saved { message } if message.parts[0]["type"] == "summary")).unwrap();
     let pos_user = evs.iter().position(|e| matches!(e, TurnEvent::Saved { message } if message.role == "user" && message.parts[0]["type"] == "text")).unwrap();
     assert!(pos_status < pos_summary && pos_summary < pos_user);
+    e.cleanup();
+}
+
+fn errors(evs: &[TurnEvent]) -> Vec<String> {
+    evs.iter().filter_map(|e| if let TurnEvent::Error { message } = e { Some(message.clone()) } else { None }).collect()
+}
+
+#[tokio::test]
+async fn project_needs_folder_and_attachments_work() {
+    let e = setup("attach").await;
+    let core = &e.core;
+    let none = core.create_session("project", None, Some(&e.p.id), Some("alpha-1")).unwrap();
+    assert_eq!(none.folder, "");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    core.run_turn(&none.id, "halo", &[], &Notify::new(), move |ev| { let _ = tx.send(ev); }).await.unwrap();
+    let mut got = vec![]; while let Ok(ev) = rx.try_recv() { got.push(ev); }
+    assert!(errors(&got).iter().any(|m| m.contains("folder")), "{got:?}");
+    assert!(core.get_messages(&none.id).unwrap().is_empty(), "tidak boleh ada pesan tersimpan");
+    core.set_session_folder(&none.id, e.project.to_str().unwrap()).unwrap();
+    assert!(core.set_session_folder(&none.id, "Z:\\tidak\\ada").is_err());
+
+    // lampiran: isi file ikut ke model, UI hanya melihat part `file`; duplikat digabung
+    let evs = e.turn_att("jelaskan @notes.txt", &["notes.txt".into(), "notes.txt".into()], |_, _| None, Arc::new(Notify::new())).await;
+    no_error(&evs);
+    let msgs = core.get_messages(&e.s.id).unwrap();
+    let user = msgs.iter().find(|m| m.role == "user").unwrap();
+    assert_eq!(user.parts.len(), 2);
+    assert_eq!(user.parts[1]["type"], "file");
+    assert_eq!(user.parts[1]["path"], "notes.txt");
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("<file path=\\\"notes.txt\\\">"));
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("rahasia-123"));
+
+    // path salah / di luar folder -> error, tidak ada pesan baru
+    let before = core.get_messages(&e.s.id).unwrap().len();
+    for bad in ["nope.txt", "../x.txt"] {
+        let evs = e.turn_att("x", &[bad.into()], |_, _| None, Arc::new(Notify::new())).await;
+        assert!(!errors(&evs).is_empty(), "{bad}");
+    }
+    assert_eq!(core.get_messages(&e.s.id).unwrap().len(), before);
+
+    // daftar file untuk autocomplete
+    let files = zcode_core::tools::list_files(&e.project).unwrap();
+    assert!(files.contains(&"notes.txt".to_string()) && files.contains(&"AGENTS.md".to_string()));
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn plain_chat_has_no_tools_folder_or_instructions() {
+    let e = setup("chat").await;
+    let core = &e.core;
+    let chat = core.create_session("chat", Some(e.project.to_str().unwrap()), Some(&e.p.id), Some("alpha-1")).unwrap();
+    assert_eq!(chat.kind, "chat");
+    assert_eq!(chat.folder, "", "folder diabaikan untuk chat biasa");
+    assert!(core.set_session_folder(&chat.id, e.project.to_str().unwrap()).is_err());
+    assert!(core.create_session("aneh", None, None, None).is_err());
+
+    let run = |text: &'static str, atts: Vec<String>| {
+        let id = chat.id.clone();
+        async move {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            core.run_turn(&id, text, &atts, &Notify::new(), move |ev| { let _ = tx.send(ev); }).await.unwrap();
+            let mut v = vec![]; while let Ok(ev) = rx.try_recv() { v.push(ev); } v
+        }
+    };
+    let evs = run("halo chat", vec![]).await;
+    no_error(&evs);
+    assert_eq!(deltas(&evs), "Halo dunia");
+    {
+        let b = e.bodies.lock().unwrap();
+        let body = b.last().unwrap();
+        assert!(!body.contains("\"tools\"") && !body.contains("Working directory") && !body.contains("AGENTS-MARKER"), "{body}");
+    }
+    assert!(!errors(&run("x", vec!["notes.txt".into()]).await).is_empty(), "lampiran ditolak di chat biasa");
+    let cu = core.context_usage(&chat.id).unwrap();
+    assert_eq!((cu.tool_tokens, cu.instruction_tokens), (0, 0));
+
+    // setting global: tools dimatikan -> sesi project juga tanpa tools
+    assert!(core.tools_enabled());
+    core.set_setting("tools", "false").unwrap();
+    assert!(!core.tools_enabled());
+    e.turn("halo project").await;
+    assert!(!e.bodies.lock().unwrap().last().unwrap().contains("\"tools\""));
+    assert_eq!(core.context_usage(&e.s.id).unwrap().tool_tokens, 0);
+    core.set_setting("tools", "true").unwrap();
+    e.turn("halo lagi").await;
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("\"tools\""));
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn edit_rewinds_history_and_optionally_files() {
+    let e = setup("rewind").await;
+    let core = &e.core;
+    core.set_session_permission(&e.s.id, "bypass").unwrap();
+    let out = e.project.join("out.txt");
+    let users = || {
+        core.get_messages(&e.s.id).unwrap().into_iter().filter(|m| m.role == "user").collect::<Vec<_>>()
+    };
+
+    e.turn("halo").await;
+    e.turn("tulis file").await;
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hasil");
+    let second = users()[1].id.clone();
+
+    let p = core.rewind_preview(&e.s.id, &second).unwrap();
+    assert_eq!(p.files.len(), 1);
+    assert_eq!((p.files[0].path.as_str(), p.files[0].action.as_str(), p.files[0].changed_since), ("out.txt", "delete", false));
+    std::fs::write(&out, "diubah manual").unwrap();
+    assert!(core.rewind_preview(&e.s.id, &second).unwrap().files[0].changed_since);
+
+    // pesan assistant tidak bisa diedit
+    let assistant = core.get_messages(&e.s.id).unwrap().into_iter().find(|m| m.role == "assistant").unwrap();
+    assert!(core.rewind(&e.s.id, &assistant.id, true).is_err());
+
+    // chat saja: riwayat dipotong, file dibiarkan, tapi masih bisa dikembalikan dari pesan yang lebih awal
+    core.rewind(&e.s.id, &second, false).unwrap();
+    assert_eq!(users().len(), 1);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "diubah manual");
+    e.turn("halo lagi").await;
+    assert!(core.rewind_preview(&e.s.id, &users()[1].id).unwrap().files.is_empty());
+    let first = users()[0].id.clone();
+    assert_eq!(core.rewind_preview(&e.s.id, &first).unwrap().files.len(), 1);
+
+    core.rewind(&e.s.id, &first, true).unwrap();
+    assert!(!out.exists(), "file yang dibuat model dihapus");
+    assert!(core.get_messages(&e.s.id).unwrap().is_empty());
+
+    // file yang sudah ada dikembalikan ke isi sebelum pesan itu
+    std::fs::write(&out, "asli").unwrap();
+    e.turn("tulis file").await;
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "hasil");
+    let m = users()[0].id.clone();
+    assert_eq!(core.rewind_preview(&e.s.id, &m).unwrap().files[0].action, "restore");
+    core.rewind(&e.s.id, &m, true).unwrap();
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "asli");
     e.cleanup();
 }

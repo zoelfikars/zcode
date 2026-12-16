@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "zcode-web", "runtimeExecutable": "pnpm", "runtimeArgs": ["dev"], "port": 1420 }
+  ]
+}

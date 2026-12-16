@@ -8,6 +8,7 @@ futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
 keyring = { version = "3", features = ["windows-native"] }
+portable-pty = "0.9.0"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }

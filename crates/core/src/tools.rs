@@ -169,7 +169,7 @@ fn display(root: &Path, p: &Path) -> String {
 fn walker(base: &Path) -> ignore::Walk {
     WalkBuilder::new(base)
         .hidden(false) // .github, .env.example dll. tetap terlihat; .git disaring di bawah
-        .filter_entry(|e| e.file_name() != ".git")
+        .filter_entry(|e| !matches!(e.file_name().to_str(), Some(".git" | "node_modules" | ".dart_tool")))
         .build()
 }
 
@@ -321,10 +321,51 @@ fn grep(root: &Path, a: GrepArgs) -> Result<String> {
     Ok(s)
 }
 
+// ---------- lampiran & daftar file (untuk @tag di UI) ----------
+
+const MAX_ATTACH_BYTES: u64 = 200 * 1024;
+const MAX_LISTED_FILES: usize = 200_000;
+
+/// Semua file project (relatif, pakai `/`), menghormati .gitignore. Untuk autocomplete `@file`.
+pub fn list_files(root: &Path) -> Result<Vec<String>> {
+    let base = resolve(root, ".")?;
+    let mut out: Vec<String> = Vec::new();
+    for entry in walker(&base).filter_map(|e| e.ok()) {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        out.push(display(&base, entry.path()));
+        if out.len() >= MAX_LISTED_FILES {
+            break;
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Baca file yang di-tag user. Mengembalikan (path relatif, isi). File besar dipotong.
+pub fn read_attachment(root: &Path, rel: &str) -> Result<(String, String)> {
+    let p = resolve(root, rel)?;
+    if p.is_dir() {
+        return Err(Error::msg(format!("{rel} adalah folder, bukan file")));
+    }
+    let size = fs::metadata(&p)?.len();
+    let mut buf = Vec::new();
+    fs::File::open(&p)?.take(MAX_ATTACH_BYTES).read_to_end(&mut buf)?;
+    if looks_binary(&buf) {
+        return Err(Error::msg(format!("{rel} adalah file biner, tidak bisa dilampirkan")));
+    }
+    let mut content = String::from_utf8_lossy(&buf).into_owned();
+    if size > MAX_ATTACH_BYTES {
+        content.push_str("\n…[file truncated]");
+    }
+    Ok((display(root, &p), content))
+}
+
 // ---------- tool yang menulis ----------
 
 /// Seperti `resolve`, tapi file boleh belum ada: yang dikanonisasi adalah ancestor terdekat yang ada.
-fn resolve_for_write(root: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_for_write(root: &Path, rel: &str) -> Result<PathBuf> {
     let root = root.canonicalize().map_err(|e| Error::msg(format!("folder sesi tidak bisa dibuka: {e}")))?;
     let p = Path::new(rel);
     let joined = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
@@ -448,7 +489,7 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
     out
 }
 
-fn kill_tree(pid: Option<u32>) {
+pub(crate) fn kill_tree(pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid) = pid {
         // `taskkill /T` mematikan juga proses anak (powershell -> node/cargo/dll).
@@ -642,5 +683,56 @@ mod tests {
         let slow = run_bash(&d, &json!({"command": "Start-Sleep 20", "timeout_ms": 1000}), &n).await;
         assert!(slow.is_error && slow.text.contains("timed out"), "{}", slow.text);
         assert!(t.elapsed().as_secs() < 10);
+    }
+}
+
+/// Ringkasan tool untuk ditampilkan di UI (Settings dan `/tools`).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolInfo {
+    pub name: String,
+    pub description: String,
+    pub needs_permission: bool,
+    pub params: Vec<String>,
+}
+
+pub fn info() -> Vec<ToolInfo> {
+    definitions()
+        .into_iter()
+        .map(|d| {
+            let params = d.schema["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+            ToolInfo {
+                name: d.name.to_string(),
+                description: d.description.to_string(),
+                needs_permission: needs_permission(d.name),
+                params,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn lists_every_file_sorted_and_skips_junk_dirs() {
+        let d = std::env::temp_dir().join(format!("zcode-list-{}", crate::db::new_id()));
+        fs::create_dir_all(d.join("lib/a")).unwrap();
+        fs::create_dir_all(d.join("node_modules/x")).unwrap();
+        fs::create_dir_all(d.join(".dart_tool")).unwrap();
+        for i in 0..300 {
+            fs::write(d.join(format!("lib/a/w{i}.dart")), "x").unwrap();
+        }
+        fs::write(d.join("node_modules/x/skip.js"), "x").unwrap();
+        fs::write(d.join(".dart_tool/skip.json"), "x").unwrap();
+        let files = list_files(&d).unwrap();
+        assert_eq!(files.len(), 300, "semua file terbaca, bukan hanya sebagian");
+        assert!(files.windows(2).all(|w| w[0] <= w[1]));
+        assert!(files.iter().all(|f| !f.contains("node_modules") && !f.contains(".dart_tool")));
+        let t = info();
+        assert!(t.iter().any(|x| x.name == "bash" && x.needs_permission));
+        assert!(t.iter().any(|x| x.name == "read" && !x.needs_permission && x.params.contains(&"path".to_string())));
+        let _ = fs::remove_dir_all(&d);
     }
 }

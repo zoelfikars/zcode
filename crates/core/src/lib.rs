@@ -7,11 +7,14 @@ pub mod db;
 pub mod compact;
 pub mod error;
 pub mod git;
+pub mod gitview;
 pub mod instructions;
 pub mod provider;
+pub mod rewind;
 pub mod secrets;
 pub mod tools;
 pub mod types;
+pub mod workspace;
 
 pub use db::Core;
 pub use error::{Error, Result};
