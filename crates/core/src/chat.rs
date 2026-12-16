@@ -63,7 +63,11 @@ Prefer grep/glob to find things instead of guessing paths, and read a file befor
 Prefer edit over rewriting a whole file with write. If the user denies an action, do not retry it; \
 explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive.";
 
-pub fn build_system(folder: &str, files: &[InstructionFile], tools_on: bool) -> String {
+const CHAT_PROMPT: &str = "You are zcode, a helpful AI assistant. Answer concisely and use Markdown for formatting.";
+
+/// `folder = None` untuk chat biasa: prompt polos tanpa folder, tools, atau instruksi project.
+pub fn build_system(folder: Option<&str>, files: &[InstructionFile], tools_on: bool) -> String {
+    let Some(folder) = folder else { return CHAT_PROMPT.to_string() };
     let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
     let mut s = format!(
         "{BASE_PROMPT}\n\nWorking directory: {folder}\nPlatform: {}\nShell for bash tool: {shell}\n",
@@ -86,6 +90,7 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
         .iter()
         .map(|p| match p {
             Part::Text { text } | Part::Summary { text } => estimate_tokens(text),
+            Part::File { path, content } => estimate_tokens(path) + estimate_tokens(content),
             Part::ToolCall { name, args, .. } => estimate_tokens(name) + estimate_tokens(&args.to_string()),
             Part::ToolResult { content, .. } => estimate_tokens(content),
         })
@@ -206,10 +211,11 @@ impl Core {
         &self,
         session_id: &str,
         text: &str,
+        attachments: &[String],
         cancel: &Notify,
         mut emit: impl FnMut(TurnEvent) + Send,
     ) -> Result<()> {
-        match self.run_turn_inner(session_id, text, cancel, &mut emit).await {
+        match self.run_turn_inner(session_id, text, attachments, cancel, &mut emit).await {
             Ok(()) => emit(TurnEvent::Done),
             Err(e) => emit(TurnEvent::Error { message: e.to_string() }),
         }
@@ -220,6 +226,7 @@ impl Core {
         &self,
         session_id: &str,
         text: &str,
+        attachments: &[String],
         cancel: &Notify,
         emit: &mut (impl FnMut(TurnEvent) + Send),
     ) -> Result<()> {
@@ -228,6 +235,13 @@ impl Core {
             return Err(Error::msg("pesan kosong"));
         }
         let session = self.get_session(session_id)?;
+        let project = session.kind == "project";
+        if project && session.folder.trim().is_empty() {
+            return Err(Error::msg("pilih folder project dulu sebelum mengirim pesan"));
+        }
+        if !project && !attachments.is_empty() {
+            return Err(Error::msg("lampiran file hanya tersedia di sesi project"));
+        }
         let c = self.conn_info(&session)?;
 
         // Kompaksi otomatis sebelum pesan baru masuk, supaya request tidak melewati batas context.
@@ -245,16 +259,25 @@ impl Core {
             }
         }
 
-        self.save(session_id, "user", &[Part::Text { text: text.into() }], emit)?;
+        // Lampiran dibaca sebelum apa pun disimpan, supaya path yang salah tidak meninggalkan pesan setengah jadi.
+        let mut user_parts = vec![Part::Text { text: text.into() }];
+        let mut seen = std::collections::HashSet::new();
+        for a in attachments {
+            let (path, content) = tools::read_attachment(Path::new(&session.folder), a)?;
+            if seen.insert(path.clone()) {
+                user_parts.push(Part::File { path, content });
+            }
+        }
+        self.save(session_id, "user", &user_parts, emit)?;
         if session.title == "New chat" {
             let t: String = text.lines().next().unwrap_or(text).chars().take(48).collect();
             self.rename_session(session_id, &t)?;
         }
 
-        let tools_on = session.tools;
+        let tools_on = project && self.tools_enabled();
         let defs = if tools_on { tools::definitions() } else { vec![] };
-        let files = instructions::load(Path::new(&session.folder));
-        let system = build_system(&session.folder, &files, tools_on);
+        let files = if project { instructions::load(Path::new(&session.folder)) } else { vec![] };
+        let system = build_system(project.then_some(session.folder.as_str()), &files, tools_on);
         let folder = PathBuf::from(&session.folder);
 
         for step in 0..MAX_STEPS {
@@ -340,7 +363,16 @@ to do and ask how to proceed."
                             true,
                         )
                     } else {
+                        let checkpoint = call
+                            .args
+                            .get("path")
+                            .and_then(|p| p.as_str())
+                            .filter(|_| tools::is_edit(&call.name))
+                            .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
                         let (out, is_error, was_cancelled) = exec_tool(&folder, &call, cancel).await;
+                        if let Some(id) = checkpoint.filter(|_| !was_cancelled) {
+                            self.finish_checkpoint(id, is_error);
+                        }
                         stopped = was_cancelled;
                         (out, is_error)
                     }
@@ -365,15 +397,17 @@ to do and ask how to proceed."
             [session_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let files = instructions::load(Path::new(&s.folder));
+        let project = s.kind == "project";
+        let tools_on = project && self.tools_enabled();
+        let files = if project { instructions::load(Path::new(&s.folder)) } else { vec![] };
         let info: Vec<InstructionInfo> = files
             .iter()
             .map(|f| InstructionInfo { path: f.path.clone(), scope: f.scope.clone(), tokens: estimate_tokens(&f.content) })
             .collect();
         let instruction_tokens: u32 = info.iter().map(|i| i.tokens).sum();
-        let system_tokens = estimate_tokens(&build_system(&s.folder, &[], s.tools));
-        let tool_tokens = if s.tools { tools_tokens() } else { 0 };
-        let message_tokens: u32 = self.history(session_id, s.tools)?.iter().map(message_tokens).sum();
+        let system_tokens = estimate_tokens(&build_system(project.then_some(s.folder.as_str()), &[], tools_on));
+        let tool_tokens = if tools_on { tools_tokens() } else { 0 };
+        let message_tokens: u32 = self.history(session_id, tools_on)?.iter().map(message_tokens).sum();
         let estimated = system_tokens + instruction_tokens + tool_tokens + message_tokens;
         let window = match (&s.provider_id, &s.model) {
             (Some(p), Some(m)) => self.window_for(p, m),

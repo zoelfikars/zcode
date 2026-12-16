@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions(
   provider_id TEXT, model TEXT,
   last_input INTEGER NOT NULL DEFAULT 0, last_output INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS messages(
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -58,8 +59,9 @@ impl Core {
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
-        // Migrasi ringan: kolom `tools` ditambahkan belakangan. Error "duplicate column" diabaikan.
-        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN tools INTEGER NOT NULL DEFAULT 1", []);
+        conn.execute_batch(crate::rewind::SCHEMA)?;
+        // Migrasi ringan; error "duplicate column" diabaikan. (Kolom `tools` lama dibiarkan tak terpakai.)
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
         Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default() })
@@ -199,17 +201,51 @@ impl Core {
             .unwrap_or(DEFAULT_WINDOW)
     }
 
+    // ---------- settings ----------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row("SELECT value FROM settings WHERE key=?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO settings(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=?2",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Tools aktif untuk sesi project kecuali dimatikan di Settings.
+    pub fn tools_enabled(&self) -> bool {
+        self.get_setting("tools").ok().flatten().map(|v| v != "false").unwrap_or(true)
+    }
+
     // ---------- sessions ----------
 
-    pub fn create_session(&self, folder: &str, provider_id: Option<&str>, model: Option<&str>) -> Result<Session> {
-        if !Path::new(folder).is_dir() {
+    /// `kind`: "project" (punya folder, boleh pakai tools) atau "chat" (obrolan biasa tanpa folder).
+    /// Folder project boleh dikosongkan saat dibuat; wajib dipilih sebelum mengirim pesan.
+    pub fn create_session(
+        &self,
+        kind: &str,
+        folder: Option<&str>,
+        provider_id: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Session> {
+        if !matches!(kind, "project" | "chat") {
+            return Err(Error::msg(format!("jenis sesi tidak dikenal: {kind}")));
+        }
+        let folder = if kind == "chat" { "" } else { folder.unwrap_or("").trim() };
+        if !folder.is_empty() && !Path::new(folder).is_dir() {
             return Err(Error::msg(format!("folder tidak ada: {folder}")));
         }
         let (id, now) = (new_id(), now_ms());
         let title = "New chat".to_string();
         self.conn().execute(
-            "INSERT INTO sessions(id,title,folder,provider_id,model,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
-            params![id, title, folder, provider_id, model, now],
+            "INSERT INTO sessions(id,title,folder,provider_id,model,created_at,updated_at,kind) VALUES(?1,?2,?3,?4,?5,?6,?6,?7)",
+            params![id, title, folder, provider_id, model, now, kind],
         )?;
         Ok(Session {
             id,
@@ -219,10 +255,12 @@ impl Core {
             model: model.map(Into::into),
             created_at: now,
             updated_at: now,
-            tools: true,
+            kind: kind.into(),
             permission: "ask".into(),
         })
     }
+
+    const SESSION_COLS: &'static str = "id,title,folder,provider_id,model,created_at,updated_at,kind,permission";
 
     fn row_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
         Ok(Session {
@@ -233,27 +271,21 @@ impl Core {
             model: r.get(4)?,
             created_at: r.get(5)?,
             updated_at: r.get(6)?,
-            tools: r.get::<_, i64>(7)? != 0,
+            kind: r.get(7)?,
             permission: r.get(8)?,
         })
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
         let c = self.conn();
-        let mut s = c.prepare(
-            "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools,permission FROM sessions ORDER BY updated_at DESC",
-        )?;
+        let mut s = c.prepare(&format!("SELECT {} FROM sessions ORDER BY updated_at DESC", Self::SESSION_COLS))?;
         let rows = s.query_map([], Self::row_session)?.collect::<std::result::Result<_, _>>()?;
         Ok(rows)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Session> {
         self.conn()
-            .query_row(
-                "SELECT id,title,folder,provider_id,model,created_at,updated_at,tools,permission FROM sessions WHERE id=?1",
-                [id],
-                Self::row_session,
-            )
+            .query_row(&format!("SELECT {} FROM sessions WHERE id=?1", Self::SESSION_COLS), [id], Self::row_session)
             .optional()?
             .ok_or_else(|| Error::msg("sesi tidak ditemukan"))
     }
@@ -280,16 +312,26 @@ impl Core {
         Ok(())
     }
 
+    /// Pilih / ganti folder sesi project. "Always allow" lama dicabut karena root tool berubah.
+    pub fn set_session_folder(&self, id: &str, folder: &str) -> Result<()> {
+        let s = self.get_session(id)?;
+        if s.kind != "project" {
+            return Err(Error::msg("chat biasa tidak punya folder"));
+        }
+        let folder = folder.trim();
+        if !Path::new(folder).is_dir() {
+            return Err(Error::msg(format!("folder tidak ada: {folder}")));
+        }
+        self.conn().execute("UPDATE sessions SET folder=?2 WHERE id=?1", params![id, folder])?;
+        self.reset_permissions(id);
+        Ok(())
+    }
+
     pub fn set_session_permission(&self, id: &str, mode: &str) -> Result<()> {
         if !matches!(mode, "ask" | "accept_edits" | "bypass") {
             return Err(Error::msg(format!("mode izin tidak dikenal: {mode}")));
         }
         self.conn().execute("UPDATE sessions SET permission=?2 WHERE id=?1", params![id, mode])?;
-        Ok(())
-    }
-
-    pub fn set_session_tools(&self, id: &str, enabled: bool) -> Result<()> {
-        self.conn().execute("UPDATE sessions SET tools=?2 WHERE id=?1", params![id, enabled as i64])?;
         Ok(())
     }
 
@@ -339,7 +381,7 @@ impl Core {
         Ok(msgs
             .filter(|m| m.role != "tool")
             .map(|mut m| {
-                m.parts.retain(|p| matches!(p, Part::Text { .. } | Part::Summary { .. }));
+                m.parts.retain(|p| matches!(p, Part::Text { .. } | Part::Summary { .. } | Part::File { .. }));
                 m
             })
             .filter(|m| !m.parts.is_empty())

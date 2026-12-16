@@ -53,7 +53,8 @@ pub struct Session {
     pub model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
-    pub tools: bool,
+    /// "project" atau "chat"
+    pub kind: String,
     /// ask | accept_edits | bypass
     pub permission: String,
 }

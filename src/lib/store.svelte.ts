@@ -1,8 +1,27 @@
 import { open } from '@tauri-apps/plugin-dialog';
 import { api, errText } from './api';
+import { closeSessionTerminals } from './terminals.svelte';
 import type {
-  ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, TurnEvent,
+  RewindPreview, ToolInfo, ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, SessionKind, TurnEvent,
 } from './types';
+
+const SIDEBAR_KEY = 'zcode.sidebar';
+export type Pane = 'files' | 'changes' | 'terminal' | 'browser' | 'graph';
+
+/** Ambil nama file yang di-tag dengan `@path` / `@"path dengan spasi"` dari teks. */
+export function extractTags(text: string, known: Set<string>): string[] {
+  const out: string[] = [];
+  for (const m of text.matchAll(/(^|\s)@("([^"]+)"|\S+)/g)) {
+    const raw = m[3] ?? m[2];
+    for (const cand of [raw, raw.replace(/[),.;:!?]+$/, '')]) {
+      if (known.has(cand)) {
+        if (!out.includes(cand)) out.push(cand);
+        break;
+      }
+    }
+  }
+  return out;
+}
 
 class Store {
   providers = $state<Provider[]>([]);
@@ -18,13 +37,26 @@ class Store {
   perm = $state<Record<string, PermissionRequest>>({});
   /** sessionId -> info proses ("Compacting…") */
   status = $state<Record<string, string>>({});
+  /** folder -> daftar file project (untuk @tag) */
+  files = $state.raw<Record<string, string[]>>({}); // raw: daftar bisa puluhan ribu item, jangan dibungkus proxy
+  /** sessionId -> draft pesan yang belum dikirim */
+  inputs = $state<Record<string, string>>({});
   error = $state('');
   search = $state('');
-  showProviders = $state(false);
+  showSettings = $state(false);
+  panel = $state<Pane | null>(null);
+  tools = $state<ToolInfo[]>([]);
+  /** Alert "pilih folder dulu" muncul saat kirim pesan di sesi project tanpa folder. */
+  folderPrompt = $state(false);
+  toolsEnabled = $state(true);
+  sidebarOpen = $state(typeof localStorage === 'undefined' ? true : localStorage.getItem(SIDEBAR_KEY) !== 'closed');
   ready = $state(false);
 
   get active(): Session | null {
     return this.sessions.find((s) => s.id === this.activeId) ?? null;
+  }
+  get isProject(): boolean {
+    return this.active?.kind === 'project';
   }
   get busy(): boolean {
     return this.activeId !== null && this.activeId in this.running;
@@ -38,24 +70,70 @@ class Store {
   get statusText(): string {
     return this.activeId ? (this.status[this.activeId] ?? '') : '';
   }
+  get input(): string {
+    return this.activeId ? (this.inputs[this.activeId] ?? '') : '';
+  }
+  set input(v: string) {
+    if (this.activeId) this.inputs[this.activeId] = v;
+  }
 
   fail(e: unknown) {
     this.error = errText(e);
   }
 
+  togglePanel(p: Pane) {
+    this.panel = this.panel === p ? null : p;
+  }
+
+  /// Naik setiap kali composer perlu difokuskan dari luar.
+  focusTick = $state(0);
+
+  /** Sisipkan kutipan (gaya Markdown) di akhir draft, lalu fokus ke composer. */
+  quote(text: string) {
+    const block = text.trim().split('\n').map((l) => `> ${l}`).join('\n');
+    if (!block || !this.activeId) return;
+    const v = this.input.replace(/\n+$/, '');
+    this.input = `${v ? `${v}\n\n` : ''}${block}\n\n`;
+    this.focusTick++;
+  }
+
+  /** Sisipkan @tag file ke draft pesan sesi aktif. */
+  tagFile(path: string) {
+    const v = this.input;
+    const tag = /\s/.test(path) ? `@"${path}"` : `@${path}`;
+    this.input = v + (v && !/\s$/.test(v) ? ' ' : '') + tag + ' ';
+  }
+
+  toggleSidebar() {
+    this.sidebarOpen = !this.sidebarOpen;
+    try { localStorage.setItem(SIDEBAR_KEY, this.sidebarOpen ? 'open' : 'closed'); } catch { /* abaikan */ }
+  }
+
   async init() {
     try {
+      this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
+      this.tools = await api.listTools();
       await this.reloadProviders();
       await this.reloadSessions();
       if (this.sessions[0]) await this.select(this.sessions[0].id);
-      else if (this.providers.length === 0) this.showProviders = true;
+      else if (this.providers.length === 0) this.showSettings = true;
     } catch (e) {
       this.fail(e);
     }
     this.ready = true;
   }
 
-  // ---- providers ----
+  // ---- settings & providers ----
+  async setToolsEnabled(on: boolean) {
+    try {
+      await api.setSetting('tools', on ? 'true' : 'false');
+      this.toolsEnabled = on;
+      await this.refreshCtx();
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   async reloadProviders() {
     this.providers = await api.listProviders();
     const entries = await Promise.all(this.providers.map(async (p) => [p.id, await api.listModels(p.id)] as const));
@@ -101,12 +179,11 @@ class Store {
     return { providerId: null, model: null };
   }
 
-  async newSession(folderHint?: string) {
+  /** Sesi baru langsung jadi; folder project baru diminta saat pesan pertama dikirim. */
+  async newSession(kind: SessionKind) {
     try {
-      const folder = folderHint ?? (await open({ directory: true, title: 'Pilih folder project' }));
-      if (typeof folder !== 'string') return;
       const d = this.defaultModel();
-      const s = await api.createSession(folder, d.providerId, d.model);
+      const s = await api.createSession(kind, null, d.providerId, d.model);
       this.sessions = [s, ...this.sessions];
       await this.select(s.id);
     } catch (e) {
@@ -120,14 +197,23 @@ class Store {
     this.ctx = null;
     this.branch = null;
     try {
-      const folder = this.active?.folder;
-      const [msgs, ctx, branch] = await Promise.all([
-        api.getMessages(id),
+      const [msgs] = await Promise.all([api.getMessages(id), this.refreshMeta(id)]);
+      if (this.activeId === id) this.messages = msgs;
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /** Context + branch git sesi `id` (default: sesi aktif). */
+  async refreshMeta(id = this.activeId) {
+    if (!id) return;
+    const s = this.sessions.find((x) => x.id === id);
+    try {
+      const [ctx, branch] = await Promise.all([
         api.contextUsage(id),
-        folder ? api.gitBranch(folder) : Promise.resolve(null),
+        s?.kind === 'project' && s.folder ? api.gitBranch(s.folder) : Promise.resolve(null),
       ]);
       if (this.activeId === id) {
-        this.messages = msgs;
         this.ctx = ctx;
         this.branch = branch;
       }
@@ -137,12 +223,7 @@ class Store {
   }
 
   async refreshCtx() {
-    if (!this.activeId) return;
-    try {
-      this.ctx = await api.contextUsage(this.activeId);
-    } catch (e) {
-      this.fail(e);
-    }
+    await this.refreshMeta();
   }
 
   async rename(id: string, title: string) {
@@ -157,6 +238,8 @@ class Store {
   async remove(id: string) {
     try {
       await api.deleteSession(id);
+      closeSessionTerminals(id);
+      delete this.inputs[id];
       await this.reloadSessions();
       if (this.activeId === id) {
         this.activeId = null;
@@ -169,23 +252,29 @@ class Store {
     }
   }
 
+  /** Pilih / ganti folder sesi project lewat dialog. true kalau folder berhasil diset. */
+  async chooseFolder(): Promise<boolean> {
+    const a = this.active;
+    if (!a || a.kind !== 'project' || a.id in this.running) return false;
+    try {
+      const folder = await open({ directory: true, title: 'Select project folder', defaultPath: a.folder || undefined });
+      if (typeof folder !== 'string') return false;
+      await api.setSessionFolder(a.id, folder);
+      closeSessionTerminals(a.id); // shell lama masih di folder sebelumnya
+      await this.reloadSessions();
+      await this.refreshMeta(a.id);
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+  }
+
   async setModel(providerId: string, model: string) {
     const id = this.activeId;
     if (!id) return;
     try {
       await api.setSessionModel(id, providerId, model);
-      await this.reloadSessions();
-      await this.refreshCtx();
-    } catch (e) {
-      this.fail(e);
-    }
-  }
-
-  async setTools(enabled: boolean) {
-    const id = this.activeId;
-    if (!id) return;
-    try {
-      await api.setSessionTools(id, enabled);
       await this.reloadSessions();
       await this.refreshCtx();
     } catch (e) {
@@ -214,6 +303,40 @@ class Store {
       await this.refreshCtx();
     } catch (e) {
       this.fail(e);
+    }
+  }
+
+  // ---- file tagging ----
+  async loadFiles(folder: string, force = false) {
+    if (!folder || (!force && this.files[folder])) return;
+    try {
+      this.files = { ...this.files, [folder]: await api.listProjectFiles(folder) };
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  /** Dialog pilih file di dalam folder project -> daftar path relatif (untuk @tag). */
+  async pickFiles(): Promise<string[]> {
+    const a = this.active;
+    if (!a || a.kind !== 'project' || !a.folder) return [];
+    try {
+      const picked = await open({ multiple: true, directory: false, title: 'Attach files', defaultPath: a.folder });
+      const list = Array.isArray(picked) ? picked : typeof picked === 'string' ? [picked] : [];
+      const root = a.folder.replace(/\\/g, '/').replace(/\/+$/, '');
+      const out: string[] = [];
+      for (const p of list) {
+        const n = p.replace(/\\/g, '/');
+        if (n.toLowerCase().startsWith(root.toLowerCase() + '/')) out.push(n.slice(root.length + 1));
+        else this.error = `${n} is outside the project folder`;
+      }
+      const have = new Set(this.files[a.folder] ?? []);
+      const extra = out.filter((f) => !have.has(f)); // file yang di-ignore git tetap bisa dilampirkan
+      if (extra.length) this.files = { ...this.files, [a.folder]: [...(this.files[a.folder] ?? []), ...extra] };
+      return out;
+    } catch (e) {
+      this.fail(e);
+      return [];
     }
   }
 
@@ -255,29 +378,88 @@ class Store {
     delete this.status[id];
     try {
       await this.reloadSessions();
+      const folder = this.sessions.find((s) => s.id === id)?.folder;
+      if (folder && this.files[folder]) void this.loadFiles(folder, true); // tool mungkin membuat/menghapus file
       if (this.activeId === id) {
-        const folder = this.active?.folder;
-        const [msgs, ctx, branch] = await Promise.all([
-          api.getMessages(id),
-          api.contextUsage(id),
-          folder ? api.gitBranch(folder) : Promise.resolve(null),
-        ]);
-        if (this.activeId === id) {
-          this.messages = msgs;
-          this.ctx = ctx;
-          this.branch = branch;
-        }
+        const msgs = await api.getMessages(id);
+        if (this.activeId === id) this.messages = msgs;
+        await this.refreshMeta(id);
       }
     } catch (e) {
       this.fail(e);
     }
   }
 
-  async send(text: string) {
-    const id = this.activeId;
-    if (!id || id in this.running || !text.trim()) return;
-    if (text.trim() === '/compact') return this.compact();
-    await this.run(id, (on) => api.sendMessage(id, text, on));
+  /** Dipanggil tombol kirim / Enter. Sesi project tanpa folder memunculkan alert dulu. */
+  async submit() {
+    const a = this.active;
+    const text = this.input;
+    if (!a || !text.trim() || a.id in this.running) return;
+    if (a.kind === 'project' && !a.folder) {
+      this.folderPrompt = true;
+      return;
+    }
+    this.input = '';
+    await this.send(a, text);
+  }
+
+  private async send(a: Session, text: string, extraFiles: string[] = []) {
+    let attachments: string[] = [];
+    if (a.kind === 'project') {
+      await this.loadFiles(a.folder);
+      attachments = extractTags(text, new Set([...(this.files[a.folder] ?? []), ...extraFiles]));
+    }
+    await this.run(a.id, (on) => api.sendMessage(a.id, text, attachments, on));
+  }
+
+  // ---- edit pesan ----
+  /** Edit yang menunggu pilihan user karena ada file yang bisa dikembalikan. */
+  rewindAsk = $state<{ sessionId: string; message: Message; text: string; preview: RewindPreview } | null>(null);
+
+  /** true kalau edit diterima (langsung dikirim ulang, atau menunggu pilihan di dialog). */
+  async editMessage(message: Message, text: string): Promise<boolean> {
+    const a = this.active;
+    if (!a || !text.trim() || a.id in this.running) return false;
+    // Dicek sebelum riwayat dipotong, supaya teks tidak hilang karena belum bisa dikirim.
+    if (!a.providerId || !a.model) {
+      this.error = 'Select a model first';
+      return false;
+    }
+    try {
+      const preview = await api.rewindPreview(a.id, message.id);
+      if (preview.files.length) this.rewindAsk = { sessionId: a.id, message, text, preview };
+      else void this.resend(a.id, message, text, false);
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+  }
+
+  async resend(sessionId: string, message: Message, text: string, restoreFiles: boolean) {
+    this.rewindAsk = null;
+    const a = this.sessions.find((s) => s.id === sessionId);
+    if (!a) return;
+    try {
+      await api.rewind(sessionId, message.id, restoreFiles);
+      if (this.activeId === sessionId) this.messages = await api.getMessages(sessionId);
+      if (a.kind === 'project') await this.loadFiles(a.folder, true); // rewind bisa menghapus file
+    } catch (e) {
+      this.fail(e);
+      return;
+    }
+    const before = (await api.getMessages(sessionId)).length;
+    const previous = message.parts.flatMap((p) => (p.type === 'file' ? [p.path] : []));
+    const present = new Set(this.files[a.folder] ?? []);
+    await this.send(a, text, previous.filter((p) => present.has(p)));
+    // Gagal terkirim (mis. lampiran sudah tidak ada): jangan sampai teksnya hilang.
+    if ((await api.getMessages(sessionId)).length === before) this.inputs[sessionId] = text;
+  }
+
+  /** Dari alert: pilih folder, lalu lanjutkan pengiriman yang tertunda. */
+  async confirmFolderPrompt() {
+    this.folderPrompt = false;
+    if (await this.chooseFolder()) await this.submit();
   }
 
   async compact() {

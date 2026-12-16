@@ -1,6 +1,7 @@
 <script lang="ts">
   import { errText } from '../lib/api';
   import { store } from '../lib/store.svelte';
+  import Icon from './Icon.svelte';
   import type { Kind } from '../lib/types';
 
   let name = $state('');
@@ -36,13 +37,36 @@
   }
 </script>
 
-<svelte:window onkeydown={(e) => e.key === 'Escape' && (store.showProviders = false)} />
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (store.showSettings = false)} />
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-<div class="overlay" onclick={() => (store.showProviders = false)}>
+<div class="overlay" onclick={() => (store.showSettings = false)}>
   <div class="dialog" onclick={(e) => e.stopPropagation()}>
-    <header><h2>Providers</h2><button class="x" onclick={() => (store.showProviders = false)}>✕</button></header>
+    <header><h2>Settings</h2><button class="x" onclick={() => (store.showSettings = false)}>✕</button></header>
 
+    <h3 class="first">Tools</h3>
+    <label class="toggle">
+      <input type="checkbox" checked={store.toolsEnabled} onchange={(e) => store.setToolsEnabled(e.currentTarget.checked)} />
+      <span>
+        <b>Enable tools in project sessions</b>
+        <small class="muted">The model can read, search and edit files and run commands in the project folder (edits and commands ask for permission). Plain chats never use tools.</small>
+      </span>
+    </label>
+
+    <details class="tdet">
+      <summary><Icon name="right" size={13} /> Available tools <span class="muted">({store.tools.length})</span></summary>
+    <div class="tlist" aria-label="Available tools">
+      {#each store.tools as t (t.name)}
+        <div class="trow">
+          <code>{t.name}</code>
+          <span class="tdesc">{t.description}<span class="tp">{t.params.join(', ')}</span></span>
+          {#if t.needsPermission}<span class="perm">asks permission</span>{:else}<span class="free">read-only</span>{/if}
+        </div>
+      {/each}
+    </div>
+    </details>
+
+    <h3>Providers</h3>
     <div class="plist">
       {#each store.providers as p}
         <div class="prow">
@@ -60,7 +84,7 @@
     </div>
 
     <form onsubmit={(e) => { e.preventDefault(); add(); }}>
-      <h3>Add provider</h3>
+      <h4>Add provider</h4>
       <div class="grid">
         <label>Name<input bind:value={name} placeholder="9router" required /></label>
         <label>API type

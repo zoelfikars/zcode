@@ -27,12 +27,17 @@ const msg = (role: string, parts: Any[]) => ({
 });
 
 const sessions: Any[] = [
-  { id: 's1', title: 'Tambah izin untuk tool menulis', folder: 'C:\\Users\\dev\\Projects\\zcode', providerId: 'p1', model: 'cc/claude-sonnet-5-5', createdAt: now - 900000, updatedAt: now - 1000, tools: true, permission: 'ask' },
-  { id: 's2', title: 'Kompaksi context', folder: 'C:\\Users\\dev\\Projects\\zcode', providerId: 'p1', model: 'cc/claude-opus-5-5', createdAt: now - 800000, updatedAt: now - 90000, tools: true, permission: 'accept_edits' },
-  { id: 's3', title: 'Refactor auth service', folder: 'C:\\Users\\dev\\Projects\\esuka', providerId: 'p2', model: 'claude-sonnet-5-5', createdAt: now - 700000, updatedAt: now - 7200000, tools: true, permission: 'ask' },
-  { id: 's4', title: 'Fix bug login', folder: 'C:\\Users\\dev\\Projects\\esuka', providerId: 'p2', model: 'claude-haiku-5-5', createdAt: now - 600000, updatedAt: now - 9200000, tools: false, permission: 'ask' },
+  { id: 's1', title: 'Tambah izin untuk tool menulis', folder: 'C:\\Users\\dev\\Projects\\zcode', providerId: 'p1', model: 'cc/claude-sonnet-5-5', createdAt: now - 900000, updatedAt: now - 1000, kind: 'project', permission: 'ask' },
+  { id: 's2', title: 'Kompaksi context', folder: 'C:\\Users\\dev\\Projects\\zcode', providerId: 'p1', model: 'cc/claude-opus-5-5', createdAt: now - 800000, updatedAt: now - 90000, kind: 'project', permission: 'accept_edits' },
+  { id: 's3', title: 'Refactor auth service', folder: 'C:\\Users\\dev\\Projects\\esuka', providerId: 'p2', model: 'claude-sonnet-5-5', createdAt: now - 700000, updatedAt: now - 7200000, kind: 'project', permission: 'ask' },
+  { id: 's4', title: 'Fix bug login', folder: 'C:\\Users\\dev\\Projects\\esuka', providerId: 'p2', model: 'claude-haiku-5-5', createdAt: now - 600000, updatedAt: now - 9200000, kind: 'project', permission: 'ask' },
+  { id: 's5', title: 'Rust vs Go', folder: '', providerId: 'p1', model: 'cc/claude-sonnet-5-5', createdAt: now - 500000, updatedAt: now - 300000, kind: 'chat', permission: 'ask' },
+  { id: 's6', title: 'Sesi tanpa folder', folder: '', providerId: 'p1', model: 'cc/claude-sonnet-5-5', createdAt: now - 400000, updatedAt: now - 200000, kind: 'project', permission: 'ask' },
 ];
+// sesi demo: chat biasa (s5) dan project tanpa folder (s6)
 const messages: Record<string, Any[]> = {
+  s5: [msg('user', [T('Apa bedanya Rust dan Go?')]), msg('assistant', [T('Rust fokus pada keamanan memori tanpa GC; Go fokus pada kesederhanaan dan concurrency.')])],
+  s6: [],
   s1: [
     msg('user', [T('Tambahkan validasi di fungsi `add_provider` supaya base URL kosong ditolak.')]),
     msg('assistant', [T('Saya lihat dulu implementasinya.'), call('c1', 'grep', { pattern: 'fn add_provider', path: 'crates/core/src' })]),
@@ -63,6 +68,8 @@ const messages: Record<string, Any[]> = {
   s3: [], s4: [],
 };
 
+const settings: Record<string, string> = {};
+const termCh: Record<string, Any> = {};
 let pendingResolve: ((d: string) => void) | null = null;
 
 const emit = (ch: Any, e: Any) => ch.onmessage?.(e);
@@ -73,7 +80,7 @@ async function streamText(ch: Any, text: string) {
 async function sendMessage(a: Any) {
   const s = sessions.find((x) => x.id === a.sessionId)!;
   const ch = a.onEvent;
-  const um = msg('user', [T(a.text)]);
+  const um = msg('user', [T(a.text), ...(a.attachments ?? []).map((p: string) => ({ type: 'file', path: p, content: '…' }))]);
   messages[s.id].push(um);
   emit(ch, { type: 'saved', message: um });
   await sleep(300);
@@ -121,13 +128,56 @@ const handlers: Record<string, (a: Any) => Any> = {
   set_model_window: () => null,
   list_sessions: () => [...sessions].sort((x, y) => y.updatedAt - x.updatedAt),
   create_session: (a) => {
-    const s = { id: id(), title: 'New chat', folder: a.folder, providerId: a.providerId, model: a.model, createdAt: Date.now(), updatedAt: Date.now(), tools: true, permission: 'ask' };
+    const s = { id: id(), title: 'New chat', kind: a.kind, folder: a.kind === 'chat' ? '' : (a.folder ?? ''), providerId: a.providerId, model: a.model, createdAt: Date.now(), updatedAt: Date.now(), kind: 'project', permission: 'ask' };
     sessions.push(s); messages[s.id] = []; return s;
   },
   rename_session: (a) => { sessions.find((s) => s.id === a.id)!.title = a.title; },
   delete_session: (a) => { sessions.splice(sessions.findIndex((s) => s.id === a.id), 1); },
   set_session_model: (a) => { Object.assign(sessions.find((s) => s.id === a.id)!, { providerId: a.providerId, model: a.model }); },
-  set_session_tools: (a) => { sessions.find((s) => s.id === a.id)!.tools = a.enabled; },
+  set_session_folder: (a) => { sessions.find((s) => s.id === a.id)!.folder = a.folder; },
+  list_dir: (a) =>
+    a.path === ''
+      ? [{ name: 'crates', path: 'crates', dir: true }, { name: 'src', path: 'src', dir: true }, { name: 'AGENTS.md', path: 'AGENTS.md', dir: false }, { name: 'Cargo.toml', path: 'Cargo.toml', dir: false }]
+      : [{ name: 'lib', path: a.path + '/lib', dir: true }, { name: 'main.rs', path: a.path + '/main.rs', dir: false }],
+  preview_file: (a) => `// ${a.path}\nfn main() {\n    println!("halo");\n}\n`,
+  term_open: (a) => { termCh[a.id] = a.onEvent; setTimeout(() => emit(a.onEvent, { type: 'output', data: '\x1b[32m(mock shell)\x1b[0m PS> ' }), 50); },
+  term_write: (a) => emit(termCh[a.id], { type: 'output', data: a.data === '\r' ? '\r\nPS> ' : a.data }),
+  term_resize: () => null,
+  term_close: () => null,
+  'plugin:window|minimize': () => null,
+  'plugin:window|toggle_maximize': () => null,
+  'plugin:window|close': () => null,
+  git_status: () => [
+    { path: 'crates/core/src/db.rs', oldPath: null, status: 'M', staged: false },
+    { path: 'src/components/GraphPane.svelte', oldPath: null, status: '?', staged: false },
+    { path: 'src/lib/graph.ts', oldPath: null, status: 'A', staged: true },
+  ],
+  git_diff: () => 'diff --git a/x b/x\n@@ -1,2 +1,2 @@\n fn main() {\n-    old();\n+    new();\n',
+  git_show: () => 'commit abc\n src/x | 2 +-\n@@ -1 +1 @@\n-a\n+b\n',
+  git_log: () => {
+    const c = (hash: string, parents: string[], subject: string, refs: string[] = []) => ({ hash, parents, subject, refs, author: 'zoelfikars', time: Math.floor(now / 1000) });
+    return [
+      c('1111111aaaa', ['2222222bbbb', '3333333cccc'], 'Merge branch fitur', ['HEAD -> main']),
+      c('3333333cccc', ['4444444dddd'], 'Add git graph pane', ['fitur']),
+      c('2222222bbbb', ['4444444dddd'], 'Fix terminal focus', ['origin/main']),
+      c('4444444dddd', ['5555555eeee'], 'Add read-only agent tools'),
+      c('5555555eeee', [], 'Initial scaffold'),
+    ];
+  },
+  rewind_preview: () => ({ commands: 1, files: [{ path: 'hello.txt', action: 'delete', changedSince: false }, { path: 'crates/core/src/db.rs', action: 'restore', changedSince: true }] }),
+  rewind: (a) => {
+    const list = messages[a.sessionId];
+    list.splice(list.findIndex((m) => m.id === a.messageId));
+  },
+  list_tools: () => [
+    { name: 'read', description: 'Read a text file from the project.', needsPermission: false, params: ['path', 'offset', 'limit'] },
+    { name: 'edit', description: 'Replace text in a file.', needsPermission: true, params: ['path', 'old_string', 'new_string', 'replace_all'] },
+    { name: 'bash', description: 'Run a shell command.', needsPermission: true, params: ['command', 'timeout'] },
+  ],
+  list_project_files: () => [...Array.from({ length: 5000 }, (_, i) => `lib/feature_${i % 50}/widgets/item_${i}.dart`),
+'AGENTS.md', 'Cargo.toml', 'README.md', 'crates/core/src/db.rs', 'crates/core/src/chat.rs', 'crates/core/src/tools.rs', 'src/lib/store.svelte.ts', 'src/components/Composer.svelte'],
+  get_setting: (a) => settings[a.key] ?? null,
+  set_setting: (a) => { settings[a.key] = a.value; },
   set_session_permission: (a) => { sessions.find((s) => s.id === a.id)!.permission = a.mode; },
   get_messages: (a) => messages[a.sessionId] ?? [],
   context_usage: (a) => {
@@ -144,11 +194,12 @@ const handlers: Record<string, (a: Any) => Any> = {
   respond_permission: (a) => { pendingResolve?.(a.decision); pendingResolve = null; },
   reset_permissions: () => null,
   stop_generation: () => null,
-  'plugin:dialog|open': () => 'C:\\Users\\dev\\Projects\\newproj',
+  'plugin:dialog|open': (a) => (a.options?.multiple ? ['C:\\Users\\dev\\Projects\\zcode\\Cargo.toml'] : 'C:\\Users\\dev\\Projects\\newproj'),
 };
 
 let cb = 0;
 (window as Any).__TAURI_INTERNALS__ = {
+  metadata: { currentWindow: { label: 'main' }, currentWebview: { label: 'main' } },
   invoke: async (cmd: string, args: Any = {}) => {
     const h = handlers[cmd];
     if (!h) throw `mock: perintah tidak dikenal: ${cmd}`;
