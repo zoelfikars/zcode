@@ -64,6 +64,15 @@ const PHRASES: Record<string, [string, string]> = {
   bash: ['ran a command', 'ran # commands'],
   task: ['ran a subagent', 'ran # subagents'],
   skill: ['loaded a skill', 'loaded # skills'],
+  browser_open: ['opened a page', 'opened # pages'],
+  browser_screenshot: ['captured the page', 'captured the page # times'],
+  browser_click: ['clicked', 'clicked # times'],
+  browser_type: ['typed text', 'typed # times'],
+  browser_scroll: ['scrolled', 'scrolled # times'],
+  terminal_read: ['read the terminal', 'read the terminal # times'],
+  web_search: ['searched the web', 'searched the web # times'],
+  web_fetch: ['read a web page', 'read # web pages'],
+  ask_user: ['asked you', 'asked you # times'],
   update_plan: ['updated the plan', 'updated the plan'],
 };
 

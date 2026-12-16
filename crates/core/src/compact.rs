@@ -105,6 +105,28 @@ impl Core {
         self.compact_with(session_id, false, cancel, emit).await
     }
 
+    /// Pesan commit dari diff, memakai model sesi ini. Tidak masuk riwayat chat.
+    pub async fn commit_message(&self, session_id: &str) -> Result<String> {
+        let session = self.get_session(session_id)?;
+        let c = self.conn_info(&session)?;
+        let folder = std::path::PathBuf::from(&session.folder);
+        let body = tokio::task::spawn_blocking(move || crate::gitview::pending(&folder)).await.map_err(|e| Error::msg(e.to_string()))??;
+        let prompt = [ChatMessage::text("user", &body)];
+        let request = Request {
+            kind: c.kind,
+            base: &c.base,
+            key: &c.key,
+            model: &c.model,
+            system: "Write a git commit message for these changes, in the style of the recent subjects. \
+Reply with the message only: a subject line under 72 characters, then an optional short body. No code fences.",
+            messages: &prompt,
+            tools: &[],
+        };
+        let attempt = self.stream_retry(&request, &Notify::new(), false, &mut |_| {}).await;
+        attempt.result?;
+        Ok(attempt.answer.trim().to_string())
+    }
+
     async fn compact_with(
         &self,
         session_id: &str,

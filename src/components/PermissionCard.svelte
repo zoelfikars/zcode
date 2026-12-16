@@ -2,13 +2,16 @@
   import { store } from '../lib/store.svelte';
   import DiffView from './DiffView.svelte';
   import Icon from './Icon.svelte';
+  import QuestionCard from './QuestionCard.svelte';
 
   const req = $derived(store.pending);
   const a = $derived((req && typeof req.args === 'object' ? req.args : {}) as Record<string, any>);
   const TITLE: Record<string, string> = { edit: 'Edit file', write: 'Write file', bash: 'Run command' };
 </script>
 
-{#if req}
+{#if req?.tool === 'ask_user'}
+  {#key req.id}<QuestionCard questions={a.questions} />{/key}
+{:else if req}
   <div class="perm" role="alertdialog" aria-label="Permission request">
     <div class="ph"><Icon name="shield" size={15} /> <b>{TITLE[req.tool] ?? `Allow ${req.tool.replace(/^mcp__(.+?)__/, '$1 · ')}`}?</b>
       {#if req.tool !== 'bash'}<span class="targ trunc">{a.path ?? ''}</span>{/if}

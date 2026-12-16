@@ -27,6 +27,11 @@ export function expandCommand(body: string, args: string): string {
 
 export const COMMANDS: Command[] = [
   {
+    name: 'clear',
+    description: 'Delete every message in this session (cannot be undone)',
+    run: () => store.clear(),
+  },
+  {
     name: 'compact',
     description: 'Summarize the earlier conversation to free up context space',
     run: () => store.compact(),

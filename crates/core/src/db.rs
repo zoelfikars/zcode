@@ -53,6 +53,8 @@ pub struct Core {
     /// Koneksi MCP yang masih hidup dan error terakhirnya, per id server.
     pub(crate) mcp: Mutex<HashMap<String, std::sync::Arc<crate::mcp::McpClient>>>,
     pub(crate) mcp_errors: Mutex<HashMap<String, String>>,
+    /// Browser milik aplikasi; kosong = tool browser tidak ditawarkan ke model.
+    pub(crate) browser: std::sync::OnceLock<std::sync::Arc<dyn crate::browser::Browser>>,
 }
 
 impl Core {
@@ -69,7 +71,11 @@ impl Core {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 1000.into(), mcp: Default::default(), mcp_errors: Default::default() })
+        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 1000.into(), mcp: Default::default(), mcp_errors: Default::default(), browser: Default::default() })
+    }
+
+    pub fn set_browser(&self, browser: std::sync::Arc<dyn crate::browser::Browser>) {
+        let _ = self.browser.set(browser);
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -228,6 +234,11 @@ impl Core {
         self.get_setting("tools").ok().flatten().map(|v| v != "false").unwrap_or(true)
     }
 
+    /// Gambar terbanyak dalam satu request; 0 = tidak mengirim gambar sama sekali.
+    pub fn max_images(&self) -> usize {
+        self.get_setting("max_images").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(4)
+    }
+
     // ---------- sessions ----------
 
     /// `kind`: "project" (punya folder, boleh pakai tools) atau "chat" (obrolan biasa tanpa folder).
@@ -243,7 +254,7 @@ impl Core {
             return Err(Error::msg(format!("jenis sesi tidak dikenal: {kind}")));
         }
         let folder = if kind == "chat" { "" } else { folder.unwrap_or("").trim() };
-        if !folder.is_empty() && !Path::new(folder).is_dir() {
+        if !folder.is_empty() && !folder.starts_with("ssh://") && !Path::new(folder).is_dir() {
             return Err(Error::msg(format!("folder tidak ada: {folder}")));
         }
         let (id, now) = (new_id(), now_ms());
@@ -324,7 +335,11 @@ impl Core {
             return Err(Error::msg("chat biasa tidak punya folder"));
         }
         let folder = folder.trim();
-        if !Path::new(folder).is_dir() {
+        if folder.starts_with("ssh://") {
+            // sekaligus menguji login key dan alamatnya
+            let r = crate::ssh::Remote::parse(folder).ok_or_else(|| Error::msg("alamat SSH tidak valid"))?;
+            r.run(&format!("cd {}", crate::ssh::quote(&r.path)), None)?;
+        } else if !Path::new(folder).is_dir() {
             return Err(Error::msg(format!("folder tidak ada: {folder}")));
         }
         self.conn().execute("UPDATE sessions SET folder=?2 WHERE id=?1", params![id, folder])?;

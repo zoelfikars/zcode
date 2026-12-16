@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, Pasted } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, Pasted, GitInfo, GitOp, Decision } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -22,9 +22,21 @@ export const api = {
   createSession: (kind: SessionKind, folder: string | null, providerId: string | null, model: string | null) =>
     invoke<Session>('create_session', { kind, folder, providerId, model }),
   setSessionFolder: (id: string, folder: string) => invoke<void>('set_session_folder', { id, folder }),
+  sshConnect: (host: string, password: string, remember: boolean) => invoke<string>('ssh_connect', { host, password, remember }),
+  sshDirs: (host: string, path: string) => invoke<string[]>('ssh_dirs', { host, path }),
+  sshNeedsPassword: (folder: string) => invoke<boolean>('ssh_needs_password', { folder }),
+  sshDisconnect: (host: string) => invoke<void>('ssh_disconnect', { host }),
   listProjectFiles: (folder: string) => invoke<string[]>('list_project_files', { folder }),
   listDir: (folder: string, path: string) => invoke<DirEntry[]>('list_dir', { folder, path }),
-  previewFile: (folder: string, path: string) => invoke<string>('preview_file', { folder, path }),
+  readFile: (folder: string, path: string) => invoke<string>('read_file', { folder, path }),
+  writeFile: (folder: string, path: string, content: string, expected: string | null) =>
+    invoke<void>('write_file', { folder, path, content, expected }),
+  createPath: (folder: string, path: string, dir: boolean) => invoke<void>('create_path', { folder, path, dir }),
+  renamePath: (folder: string, from: string, to: string) => invoke<void>('rename_path', { folder, from, to }),
+  deletePath: (folder: string, path: string) => invoke<void>('delete_path', { folder, path }),
+  gitInfo: (folder: string) => invoke<GitInfo>('git_info', { folder }),
+  gitOp: (folder: string, op: GitOp) => invoke<void>('git_op', { folder, op }),
+  gitCommitMessage: (id: string) => invoke<string>('git_commit_message', { id }),
   termOpen: (id: string, folder: string, cols: number, rows: number, on: (e: TermEvent) => void) => {
     const onEvent = new Channel<TermEvent>();
     onEvent.onmessage = on;
@@ -34,10 +46,11 @@ export const api = {
   termResize: (id: string, cols: number, rows: number) => invoke<void>('term_resize', { id, cols, rows }),
   termClose: (id: string) => invoke<void>('term_close', { id }),
   gitStatus: (folder: string) => invoke<Change[]>('git_status', { folder }),
-  gitDiff: (folder: string, path: string, oldPath: string | null, untracked: boolean) =>
-    invoke<string>('git_diff', { folder, path, oldPath, untracked }),
+  gitDiff: (folder: string, path: string, oldPath: string | null, untracked: boolean, staged: boolean) =>
+    invoke<string>('git_diff', { folder, path, oldPath, untracked, staged }),
   gitLog: (folder: string, limit: number) => invoke<Commit[]>('git_log', { folder, limit }),
   gitShow: (folder: string, hash: string) => invoke<string>('git_show', { folder, hash }),
+  clear: (sessionId: string) => invoke<void>('clear_session', { sessionId }),
   rewindPreview: (sessionId: string, messageId: string) => invoke<RewindPreview>('rewind_preview', { sessionId, messageId }),
   rewind: (sessionId: string, messageId: string, restoreFiles: boolean) =>
     invoke<void>('rewind', { sessionId, messageId, restoreFiles }),
@@ -69,7 +82,7 @@ export const api = {
     stream('send_message', { sessionId, text, attachments, pasted }, on),
   compact: (sessionId: string, on: (e: TurnEvent) => void) => stream('compact_session', { sessionId }, on),
   stop: (sessionId: string) => invoke<void>('stop_generation', { sessionId }),
-  respondPermission: (requestId: string, decision: 'allow' | 'always' | 'deny') =>
+  respondPermission: (requestId: string, decision: Decision) =>
     invoke<void>('respond_permission', { requestId, decision }),
   resetPermissions: (sessionId: string) => invoke<void>('reset_permissions', { sessionId }),
 };

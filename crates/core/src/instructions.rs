@@ -6,8 +6,11 @@
 //!      Tanpa `.git`, hanya folder sesi itu sendiri.
 //! Per folder, hanya satu file dipakai: AGENTS.md kalau ada, kalau tidak CLAUDE.md.
 
+use crate::ssh::{self, Remote};
 use crate::types::InstructionFile;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 const MAX_BYTES: usize = 64 * 1024;
 
@@ -39,6 +42,34 @@ fn home() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
 }
 
+/// Instruksi project di server disimpan di sini, supaya hitungan context tidak membuka koneksi SSH.
+static REMOTE: LazyLock<Mutex<HashMap<PathBuf, Vec<InstructionFile>>>> = LazyLock::new(Default::default);
+
+/// Seperti `load`, tapi tanpa menyentuh jaringan.
+pub fn peek(folder: &Path) -> Vec<InstructionFile> {
+    match crate::tools::remote(folder) {
+        Some(_) => REMOTE.lock().expect("remote cache").get(folder).cloned().unwrap_or_default(),
+        None => load(folder),
+    }
+}
+
+fn load_remote(r: &Remote) -> Vec<InstructionFile> {
+    let script = format!(
+        "cd {} || exit 1\nd=$(pwd -P); top=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)\n\
+walk() {{ [ \"$1\" = \"$top\" ] || [ \"$1\" = / ] || walk \"$(dirname \"$1\")\"\n\
+for n in AGENTS.md CLAUDE.md; do if [ -f \"$1/$n\" ]; then printf '\\001%s\\n' \"$1/$n\"; head -c {MAX_BYTES} \"$1/$n\"; break; fi; done; }}\n\
+walk \"$d\"",
+        ssh::quote(&r.path)
+    );
+    let Ok(out) = r.run(&script, None) else { return vec![] };
+    String::from_utf8_lossy(&out)
+        .split('\u{1}')
+        .filter_map(|chunk| chunk.split_once('\n'))
+        .filter(|(_, content)| !content.trim().is_empty())
+        .map(|(path, content)| InstructionFile { path: r.url(path), scope: "project".into(), content: content.into() })
+        .collect()
+}
+
 pub fn load(folder: &Path) -> Vec<InstructionFile> {
     let mut out = vec![];
 
@@ -46,6 +77,11 @@ pub fn load(folder: &Path) -> Vec<InstructionFile> {
         let g = pick(&h.join(".config").join("zcode"), &["AGENTS.md"], "global")
             .or_else(|| pick(&h.join(".claude"), &["CLAUDE.md"], "global"));
         out.extend(g);
+    }
+    if let Some(r) = crate::tools::remote(folder) {
+        out.extend(load_remote(&r));
+        REMOTE.lock().expect("remote cache").insert(folder.to_path_buf(), out.clone());
+        return out;
     }
 
     // Kumpulkan folder dari folder sesi naik sampai root repo.

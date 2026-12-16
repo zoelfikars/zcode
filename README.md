@@ -75,3 +75,29 @@ Pratinjau UI: jalankan `pnpm dev`, lalu buka `http://localhost:1420/dev/preview.
 - MCP dengan login OAuth, resources, dan prompts.
 - Subagent yang bisa mengubah file, atau berjalan paralel.
 - Installer belum ditandatangani.
+
+## Model bisa bertanya
+
+Kalau permintaan ambigu, model memanggil `ask_user`: muncul kartu berisi pertanyaan dengan pilihan a, b, c, atau jawaban sendiri.
+
+## Cari dan baca web
+
+Di sesi project maupun Chat biasa, model punya `web_search` (lewat `/v1/search` milik provider: 9router + SearXNG) dan `web_fetch` (halaman dibaca langsung dari komputermu; minta izin kecuali `localhost`).
+
+## Editor dan Changes
+
+- **Editor**: `Ctrl+E` cari file, explorer di kiri, tab file di kanan. Edit (`Ctrl+S` simpan, `Ctrl+W` tutup), buat file/folder, rename (`F2`), dan hapus (ke Recycle Bin; di server SSH permanen). Perubahan yang belum disimpan hilang kalau aplikasi ditutup.
+- **Changes**: stage, unstage, discard, commit (termasuk amend), pesan commit otomatis, ganti/buat branch, fetch, pull, push, dan stash.
+
+## Project lewat SSH
+
+Di sesi project, klik **SSH**, isi `user@server` (atau nama dari `~/.ssh/config`), **Connect**, lalu pilih folder di server. Tool model, Terminal, Files, Changes, dan Git Graph berjalan di server.
+
+- Login dengan SSH key, atau password: hanya di memori sampai aplikasi ditutup, atau (kalau dicentang) diingat 8 jam di Windows Credential Manager. **Disconnect** mematikan koneksi dan menghapus password.
+- Operasi file/git yang tidak dijawab server dalam 60 detik diputus. Key berpassphrase perlu `ssh-agent`. Sambungkan sekali lewat terminal supaya server dikenal.
+- Server perlu `sh`, coreutils, dan `git` untuk panel git.
+- Belum didukung di server: skill dan custom command project, serta pengembalian file saat edit pesan.
+
+## Shortcut keyboard
+
+Lihat dan ubah di **Settings → Shortcuts**.

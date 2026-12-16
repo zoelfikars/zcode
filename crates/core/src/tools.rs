@@ -2,6 +2,9 @@
 //! Semua path di-sandbox ke folder sesi (symlink dan `..` yang keluar ditolak).
 
 use crate::error::{Error, Result};
+use crate::provider::Part;
+use crate::ssh::{self, Remote};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use globset::Glob;
 use ignore::WalkBuilder;
 use regex::RegexBuilder;
@@ -15,6 +18,7 @@ use std::path::{Path, PathBuf};
 const MAX_OUTPUT: usize = 30_000; // karakter yang dikirim balik ke model
 const MAX_READ_LINES: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024; // batas API Anthropic
 const MAX_GLOB: usize = 300;
 const MAX_GREP: usize = 150;
 const MAX_GREP_FILE: u64 = 2 * 1024 * 1024;
@@ -53,8 +57,9 @@ list every time; keep exactly one item in_progress while working. Skip it for si
         },
         ToolDef {
             name: "read".into(),
-            description: "Read a text file from the project. Returns lines prefixed with line numbers. \
-Use offset/limit for large files.".into(),
+            description: "Read a file from the project. Text comes back as lines prefixed with line numbers \
+(use offset/limit for large files). PNG, JPEG, GIF and WebP files are shown to you as images, so use this to \
+check screenshots and rendered frames.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -155,10 +160,58 @@ pub fn is_edit(name: &str) -> bool {
 
 /// Tool yang mengubah apa pun (ditolak di mode "plan").
 pub fn is_mutating(name: &str) -> bool {
-    needs_permission(name)
+    needs_permission(name) || matches!(name, "browser_click" | "browser_type")
+}
+
+fn image_type(p: &Path) -> Option<&'static str> {
+    match p.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Gambar yang menyertai `read` yang berhasil; hasil teksnya sendiri tidak bisa memuat gambar.
+pub fn image_of(folder: &Path, name: &str, args: &Value) -> Option<Part> {
+    if name != "read" {
+        return None;
+    }
+    let rel = args["path"].as_str()?;
+    let (p, bytes) = match remote(folder) {
+        Some(r) => {
+            image_type(Path::new(rel))?;
+            let ssh::Read::File(bytes) = r.read(rel, MAX_IMAGE_BYTES + 1).ok()? else { return None };
+            (PathBuf::from(rel), bytes)
+        }
+        None => {
+            let p = resolve(folder, rel).ok()?;
+            image_type(&p)?;
+            if fs::metadata(&p).ok()?.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+            let bytes = fs::read(&p).ok()?;
+            (p, bytes)
+        }
+    };
+    let media_type = image_type(&p)?;
+    (bytes.len() as u64 <= MAX_IMAGE_BYTES).then(|| Part::Image {
+        name: p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        media_type: media_type.into(),
+        data: STANDARD.encode(bytes),
+    })
+}
+
+/// Folder sesi yang ada di server lain.
+pub fn remote(folder: &Path) -> Option<Remote> {
+    Remote::parse(folder.to_str()?)
 }
 
 pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
+    if let Some(r) = remote(folder).filter(|_| name != "update_plan") {
+        return Ok(truncate(execute_remote(&r, name, args.clone())?));
+    }
     let out = match name {
         "update_plan" => {
             // Daftarnya sendiri dibaca UI dari argumen tool call; di sini cukup dipastikan bentuknya benar.
@@ -180,7 +233,80 @@ pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
     Ok(truncate(out))
 }
 
-fn truncate(mut s: String) -> String {
+fn execute_remote(r: &Remote, name: &str, args: Value) -> Result<String> {
+    Ok(match name {
+        "read" => {
+            let a: ReadArgs = serde_json::from_value(args)?;
+            match r.read(&a.path, 8 * 1024 * 1024)? {
+                ssh::Read::Dir(names) => format!("{} is a directory:\n{}", a.path, names.join("\n")),
+                ssh::Read::File(bytes) if image_type(Path::new(&a.path)).is_some() => {
+                    if bytes.len() as u64 > MAX_IMAGE_BYTES {
+                        return Err(Error::msg("image is larger than 5 MB; make a smaller copy first"));
+                    }
+                    format!("{} is an image ({} KB), shown below.", a.path, bytes.len().div_ceil(1024))
+                }
+                ssh::Read::File(bytes) => numbered(&bytes, a.offset, a.limit)?,
+            }
+        }
+        "glob" => {
+            let a: GlobArgs = serde_json::from_value(args)?;
+            let base = a.path.as_deref().unwrap_or(".");
+            let matcher = Glob::new(&a.pattern).map_err(|e| Error::msg(format!("glob tidak valid: {e}")))?.compile_matcher();
+            let prefix = subdir(r, base)?;
+            let mut hits: Vec<String> =
+                r.files(base)?.into_iter().filter(|f| matcher.is_match(f)).take(MAX_GLOB + 1).map(|f| format!("{prefix}{f}")).collect();
+            let more = hits.len() > MAX_GLOB;
+            hits.truncate(MAX_GLOB);
+            hits.sort();
+            match (hits.is_empty(), more) {
+                (true, _) => "no files matched".into(),
+                (_, false) => hits.join("\n"),
+                (_, true) => format!("{}\n…[more than {MAX_GLOB} matches, narrow the pattern]", hits.join("\n")),
+            }
+        }
+        "grep" => {
+            let a: GrepArgs = serde_json::from_value(args)?;
+            let base = a.path.as_deref().unwrap_or(".");
+            let file_glob = match &a.glob {
+                Some(g) => Some(Glob::new(g).map_err(|e| Error::msg(format!("glob tidak valid: {e}")))?.compile_matcher()),
+                None => None,
+            };
+            let prefix = subdir(r, base)?;
+            let found = r.grep(base, &a.pattern, a.ignore_case.unwrap_or(false))?;
+            let hits: Vec<String> = found
+                .lines()
+                .filter(|l| {
+                    let file = l.split(':').next().unwrap_or("");
+                    file_glob.as_ref().is_none_or(|m| m.is_match(file) || Path::new(file).file_name().is_some_and(|n| m.is_match(n)))
+                })
+                .take(MAX_GREP)
+                .map(|l| format!("{prefix}{}", l.chars().take(300).collect::<String>()))
+                .collect();
+            if hits.is_empty() { "no matches".into() } else { hits.join("\n") }
+        }
+        "edit" => {
+            let a: EditArgs = serde_json::from_value(args)?;
+            let ssh::Read::File(bytes) = r.read(&a.path, 8 * 1024 * 1024)? else { return Err(Error::msg("path adalah folder")) };
+            let (updated, count) = replaced(bytes, &a)?;
+            r.write(&a.path, updated.as_bytes())?;
+            format!("Edited {} ({count} replacement{})", a.path, if count == 1 { "" } else { "s" })
+        }
+        "write" => {
+            let a: WriteArgs = serde_json::from_value(args)?;
+            let created = r.write(&a.path, a.content.as_bytes())?;
+            format!("{} {} ({} lines)", if created { "Created" } else { "Overwrote" }, a.path, a.content.lines().count())
+        }
+        other => return Err(Error::msg(format!("tool tidak dikenal: {other}"))),
+    })
+}
+
+/// Awalan `sub/dir/` untuk hasil pencarian di dalam subfolder.
+fn subdir(r: &Remote, rel: &str) -> Result<String> {
+    let full = r.resolve(rel)?;
+    Ok(if full == r.path { String::new() } else { format!("{}/", r.relative(&full)) })
+}
+
+pub(crate) fn truncate(mut s: String) -> String {
     if s.chars().count() > MAX_OUTPUT {
         s = s.chars().take(MAX_OUTPUT).collect();
         s.push_str("\n…[output truncated]");
@@ -236,14 +362,25 @@ fn read(root: &Path, a: ReadArgs) -> Result<String> {
         names.sort();
         return Ok(format!("{} is a directory:\n{}", display(root, &p), names.join("\n")));
     }
+    if image_type(&p).is_some() {
+        let size = fs::metadata(&p)?.len();
+        if size > MAX_IMAGE_BYTES {
+            return Err(Error::msg("image is larger than 5 MB; make a smaller copy first"));
+        }
+        return Ok(format!("{} is an image ({} KB), shown below.", display(root, &p), size.div_ceil(1024)));
+    }
     let mut buf = Vec::new();
     fs::File::open(&p)?.take(8 * 1024 * 1024).read_to_end(&mut buf)?;
-    if looks_binary(&buf) {
+    numbered(&buf, a.offset, a.limit)
+}
+
+fn numbered(buf: &[u8], offset: Option<usize>, limit: Option<usize>) -> Result<String> {
+    if looks_binary(buf) {
         return Err(Error::msg("file biner, tidak bisa dibaca sebagai teks"));
     }
-    let text = String::from_utf8_lossy(&buf);
-    let offset = a.offset.unwrap_or(1).max(1);
-    let limit = a.limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
+    let text = String::from_utf8_lossy(buf);
+    let offset = offset.unwrap_or(1).max(1);
+    let limit = limit.unwrap_or(MAX_READ_LINES).clamp(1, MAX_READ_LINES);
     let total = text.lines().count();
     let mut out = String::new();
     for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
@@ -367,6 +504,11 @@ const MAX_LISTED_FILES: usize = 200_000;
 
 /// Semua file project (relatif, pakai `/`), menghormati .gitignore. Untuk autocomplete `@file`.
 pub fn list_files(root: &Path) -> Result<Vec<String>> {
+    if let Some(r) = remote(root) {
+        let mut out = r.files(".")?;
+        out.sort();
+        return Ok(out);
+    }
     let base = resolve(root, ".")?;
     let mut out: Vec<String> = Vec::new();
     for entry in walker(&base).filter_map(|e| e.ok()) {
@@ -384,6 +526,21 @@ pub fn list_files(root: &Path) -> Result<Vec<String>> {
 
 /// Baca file yang di-tag user. Mengembalikan (path relatif, isi). File besar dipotong.
 pub fn read_attachment(root: &Path, rel: &str) -> Result<(String, String)> {
+    if let Some(r) = remote(root) {
+        let ssh::Read::File(mut buf) = r.read(rel, MAX_ATTACH_BYTES + 1)? else {
+            return Err(Error::msg(format!("{rel} adalah folder, bukan file")));
+        };
+        let cut = buf.len() as u64 > MAX_ATTACH_BYTES;
+        buf.truncate(MAX_ATTACH_BYTES as usize);
+        if looks_binary(&buf) {
+            return Err(Error::msg(format!("{rel} adalah file biner, tidak bisa dilampirkan")));
+        }
+        let mut content = String::from_utf8_lossy(&buf).into_owned();
+        if cut {
+            content.push_str("\n…[file truncated]");
+        }
+        return Ok((r.relative(&r.resolve(rel)?).to_string(), content));
+    }
     let p = resolve(root, rel)?;
     if p.is_dir() {
         return Err(Error::msg(format!("{rel} adalah folder, bukan file")));
@@ -449,7 +606,19 @@ fn edit(root: &Path, a: EditArgs) -> Result<String> {
     if p.is_dir() {
         return Err(Error::msg("path adalah folder"));
     }
-    let bytes = fs::read(&p)?;
+    let (updated, count) = replaced(fs::read(&p)?, &a)?;
+    fs::write(&p, updated)?;
+    Ok(format!("Edited {} ({count} replacement{})", display(root, &p), if count == 1 { "" } else { "s" }))
+}
+
+/// Isi file setelah penggantian, dan jumlah tempat yang diganti.
+fn replaced(bytes: Vec<u8>, a: &EditArgs) -> Result<(String, usize)> {
+    if a.old_string.is_empty() {
+        return Err(Error::msg("old_string kosong; gunakan write untuk membuat file"));
+    }
+    if a.old_string == a.new_string {
+        return Err(Error::msg("old_string dan new_string sama"));
+    }
     if looks_binary(&bytes) {
         return Err(Error::msg("file biner tidak bisa diedit"));
     }
@@ -469,8 +638,7 @@ fn edit(root: &Path, a: EditArgs) -> Result<String> {
         )));
     }
     let updated = if all { content.replace(&old, &new) } else { content.replacen(&old, &new, 1) };
-    fs::write(&p, updated)?;
-    Ok(format!("Edited {} ({} replacement{})", display(root, &p), if all { count } else { 1 }, if all && count != 1 { "s" } else { "" }))
+    Ok((updated, if all { count } else { 1 }))
 }
 
 #[derive(Deserialize)]
@@ -552,7 +720,7 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
     let timeout = std::time::Duration::from_millis(a.timeout_ms.unwrap_or(BASH_DEFAULT_MS).clamp(1000, BASH_MAX_MS));
 
     #[cfg(windows)]
-    let mut cmd = {
+    let local = || {
         let mut c = tokio::process::Command::new("powershell.exe");
         // Paksa output UTF-8 supaya karakter non-ASCII tidak rusak.
         let script = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; {}", a.command);
@@ -561,13 +729,25 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
         c
     };
     #[cfg(not(windows))]
-    let mut cmd = {
+    let local = || {
         let mut c = tokio::process::Command::new("sh");
         c.args(["-c", &a.command]);
         c
     };
-    cmd.current_dir(folder)
-        .stdin(std::process::Stdio::null())
+    let mut cmd = match remote(folder) {
+        Some(r) => {
+            // Memutus ssh tidak selalu menghentikan proses di server, jadi server juga diberi batas waktu.
+            let (dir, run, secs) = (ssh::quote(&r.path), ssh::quote(&a.command), timeout.as_secs());
+            let script = format!("cd {dir} || exit 1; if command -v timeout >/dev/null; then exec timeout {secs} sh -c {run}; else exec sh -c {run}; fi");
+            r.command(&script).into()
+        }
+        None => {
+            let mut c = local();
+            c.current_dir(folder);
+            c
+        }
+    };
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -577,6 +757,7 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
         Err(e) => return fail(format!("Error: gagal menjalankan shell: {e}")),
     };
     let pid = child.id();
+    let _tracked = remote(folder).zip(pid).map(|(r, pid)| r.track(pid));
     let out_task = tokio::spawn(drain(child.stdout.take().expect("piped")));
     let err_task = tokio::spawn(drain(child.stderr.take().expect("piped")));
 
@@ -738,13 +919,14 @@ pub struct ToolInfo {
 pub fn info() -> Vec<ToolInfo> {
     definitions()
         .into_iter()
-        .chain([crate::subagent::definition(), crate::skills::definition()])
+        .chain(crate::web::definitions())
+        .chain([crate::ask::definition(), crate::subagent::definition(), crate::skills::definition()])
         .map(|d| {
             let params = d.schema["properties"].as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
             ToolInfo {
                 name: d.name.to_string(),
                 description: d.description.to_string(),
-                needs_permission: needs_permission(&d.name),
+                needs_permission: needs_permission(&d.name) || d.name == "web_fetch",
                 params,
             }
         })

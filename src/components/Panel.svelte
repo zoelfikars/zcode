@@ -8,7 +8,7 @@
   import TerminalPane from './TerminalPane.svelte';
 
   const TABS: { id: Pane; label: string }[] = [
-    { id: 'files', label: 'Files' },
+    { id: 'files', label: 'Editor' },
     { id: 'changes', label: 'Changes' },
     { id: 'terminal', label: 'Terminal' },
     { id: 'browser', label: 'Browser' },

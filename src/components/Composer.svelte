@@ -251,6 +251,7 @@
           <button class="chip" title={a.folder || 'Select the project folder'} onclick={() => store.chooseFolder()} disabled={store.busy}>
             <Icon name="folder" size={14} /> {a.folder ? base(a.folder) : 'Select folder'}
           </button>
+          <button class="chip" title="Work in a folder on a server over SSH" onclick={() => (store.folderPrompt = true)} disabled={store.busy}>SSH</button>
           {#if store.branch}<span class="chip static" title="Current git branch"><Icon name="branch" size={14} /> {store.branch}</span>{/if}
           {#if store.toolsEnabled || planning}<ModeChip />{/if}
         {:else}

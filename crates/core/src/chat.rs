@@ -1,6 +1,8 @@
 //! Satu giliran chat = loop agent: stream jawaban, kalau model memanggil tool maka (minta izin lalu)
 //! jalankan, kirim hasilnya balik, ulangi sampai model selesai, dibatalkan, atau kena batas langkah.
 
+use crate::ask;
+use crate::browser;
 use crate::skills;
 use crate::subagent::{self, Job};
 use crate::paste::{self, Pasted};
@@ -11,7 +13,7 @@ use crate::error::{Error, Result};
 use crate::provider::{ChatMessage, Part, ToolCall};
 use crate::tools;
 use crate::types::*;
-use crate::{instructions, secrets};
+use crate::{instructions, secrets, web};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,7 +26,7 @@ const MAX_STEPS: usize = 25;
 const MAX_TURN_COMPACTIONS: u32 = 3;
 pub const AUTO_COMPACT_RATIO: f64 = 0.85;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
@@ -32,6 +34,8 @@ pub enum Decision {
     Always,
     Deny,
     Cancelled,
+    /// Jawaban untuk `ask_user`.
+    Answer(String),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -71,6 +75,8 @@ Prefer edit over rewriting a whole file with write. If the user denies an action
 explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive. For work with several steps, keep a short checklist with update_plan.";
 
 const CHAT_PROMPT: &str = "You are zcode, a helpful AI assistant. Answer concisely and use Markdown for formatting.";
+const CHAT_WEB_PROMPT: &str = " You can search and read the web with web_search and web_fetch; use them for recent or \
+uncertain facts and cite the URLs you used.";
 
 /// Ditambahkan ke system prompt saat mode "plan": riset & rencanakan saja, jangan ubah apa pun.
 const PLAN_PROMPT: &str = "\nPlan mode is active: you are in research and planning mode, NOT in execution mode. \
@@ -85,12 +91,27 @@ pub fn build_system(folder: Option<&str>, files: &[InstructionFile], tools_on: b
 }
 
 fn build_system_with(folder: Option<&str>, files: &[InstructionFile], tools_on: bool, plan: bool) -> String {
-    let Some(folder) = folder else { return CHAT_PROMPT.to_string() };
+    // di chat biasa `tools_on` hanya berarti tool web
+    let Some(folder) = folder else { return format!("{CHAT_PROMPT}{}", if tools_on { CHAT_WEB_PROMPT } else { "" }) };
+    if let Some(r) = crate::ssh::Remote::parse(folder) {
+        let mut s = format!(
+            "{BASE_PROMPT}\n\nWorking directory: {} (on the remote server {}, reached over SSH)\n\
+Platform: Unix\nShell for bash tool: sh\n",
+            r.path, r.target
+        );
+        push_rules(&mut s, files, tools_on, plan);
+        return s;
+    }
     let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
     let mut s = format!(
         "{BASE_PROMPT}\n\nWorking directory: {folder}\nPlatform: {}\nShell for bash tool: {shell}\n",
         std::env::consts::OS
     );
+    push_rules(&mut s, files, tools_on, plan);
+    s
+}
+
+fn push_rules(s: &mut String, files: &[InstructionFile], tools_on: bool, plan: bool) {
     if tools_on {
         s.push('\n');
         s.push_str(TOOLS_PROMPT);
@@ -104,7 +125,23 @@ fn build_system_with(folder: Option<&str>, files: &[InstructionFile], tools_on: 
     for f in files {
         s.push_str(&format!("\n--- Instructions from {} ---\n{}\n", f.path, f.content.trim()));
     }
-    s
+}
+
+/// Sebagian provider membatasi jumlah gambar per request: kiriman user didahulukan, lalu yang terbaru.
+/// Hanya request yang dipangkas; riwayat tersimpan tetap utuh.
+pub(crate) fn limit_images(history: &mut [ChatMessage], mut left: usize) {
+    for own in [true, false] {
+        for m in history.iter_mut().rev().filter(|m| (m.role == "user") == own) {
+            for p in m.parts.iter_mut().rev() {
+                if matches!(p, Part::Image { .. }) {
+                    match left.checked_sub(1) {
+                        Some(n) => left = n,
+                        None => *p = Part::Text { text: "[image omitted]".into() },
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
@@ -123,11 +160,11 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
 }
 
 fn tools_tokens() -> u32 {
-    tools::definitions()
-        .into_iter()
-        .chain([subagent::definition(), skills::definition()])
-        .map(|t| estimate_tokens(&t.name) + estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string()))
-        .sum()
+    defs_tokens(tools::definitions().into_iter().chain(web::definitions()).chain([ask::definition(), subagent::definition(), skills::definition()]))
+}
+
+fn defs_tokens(defs: impl IntoIterator<Item = tools::ToolDef>) -> u32 {
+    defs.into_iter().map(|t| estimate_tokens(&t.name) + estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string())).sum()
 }
 
 pub(crate) struct Conn {
@@ -320,8 +357,13 @@ impl Core {
             self.rename_session(session_id, &t)?;
         }
 
-        let tools_on = project && self.tools_enabled();
+        let web_on = self.tools_enabled(); // tool web juga untuk chat biasa
+        let tools_on = project && web_on;
         let mut defs = if tools_on { tools::definitions() } else { vec![] };
+        if web_on {
+            defs.extend(web::definitions());
+            defs.push(ask::definition());
+        }
         // Tool MCP mengikuti saklar tools yang sama (dan hanya di sesi project).
         let mcp = if tools_on {
             match self.mcp_toolbox(cancel, emit).await? {
@@ -338,10 +380,13 @@ impl Core {
         }));
         let files = if project { instructions::load(Path::new(&session.folder)) } else { vec![] };
         let skills = if tools_on { skills::list(Some(Path::new(&session.folder))) } else { vec![] };
-        let mut system = build_system_with(project.then_some(session.folder.as_str()), &files, tools_on, plan);
+        let mut system = build_system_with(project.then_some(session.folder.as_str()), &files, web_on, plan);
         system.push_str(&skills::prompt(&skills));
         if tools_on {
             defs.push(subagent::definition());
+            if self.browser.get().is_some() {
+                defs.extend(browser::definitions());
+            }
             if !skills.is_empty() {
                 defs.push(skills::definition());
             }
@@ -365,7 +410,8 @@ impl Core {
             }
             last_results.clear();
 
-            let history = self.history(session_id, tools_on)?;
+            let mut history = self.history(session_id, web_on)?;
+            limit_images(&mut history, self.max_images());
             let request = Request {
                 kind: c.kind,
                 base: &c.base,
@@ -422,10 +468,25 @@ impl Core {
 
             // Jalankan tool satu per satu. Kalau dibatalkan di tengah, sisanya diberi hasil "Cancelled".
             let mut results: Vec<Part> = Vec::with_capacity(calls.len());
+            let mut images = vec![];
             let mut stopped = false;
             for call in calls {
                 let (content, is_error) = if stopped {
                     ("Cancelled by user.".to_string(), true)
+                } else if call.name == ask::NAME && web_on {
+                    // pertanyaan selalu sampai ke user, apa pun mode izinnya
+                    if !ask::valid(&call.args) {
+                        ("Error: questions is empty or malformed".to_string(), true)
+                    } else {
+                        match self.ask(session_id, &call, cancel, emit).await {
+                            Decision::Answer(a) => (a, false),
+                            Decision::Cancelled => {
+                                stopped = true;
+                                ("Cancelled by user.".to_string(), true)
+                            }
+                            _ => ("The user skipped the question. Continue with your best judgement and say what you assumed.".to_string(), false),
+                        }
+                    }
                 } else {
                     if self.plan_blocked(session_id, &call.name)? {
                         // Mode plan: jangan jalankan, jangan tanya — langsung laporkan ke model.
@@ -437,10 +498,21 @@ Present your plan and ask the user to approve it and switch out of plan mode to 
                         )
                     } else {
                         let mut go = true;
-                        if tools::needs_permission(&call.name) && !self.auto_allowed(session_id, &call.name)? {
+                        let web = self.browser.get().filter(|_| tools_on && browser::handles(&call.name));
+                        let needs = match web {
+                            // localhost bebas; halaman lain (tujuan atau yang sedang terbuka) perlu izin
+                            Some(_) if call.name == "terminal_read" => false,
+                            Some(_) if call.name == "browser_open" => !browser::is_local(call.args["url"].as_str().unwrap_or("")),
+                            Some(b) => {
+                                let url = b.url(session_id);
+                                !url.is_empty() && !browser::is_local(&url)
+                            }
+                            None => tools::needs_permission(&call.name) || web::needs_permission(&call.name, &call.args),
+                        };
+                        if needs && !self.auto_allowed(session_id, &call.name)? {
                             match self.ask(session_id, &call, cancel, emit).await {
                                 Decision::Allow | Decision::Always => {}
-                                Decision::Deny => go = false,
+                                Decision::Deny | Decision::Answer(_) => go = false,
                                 Decision::Cancelled => {
                                     stopped = true;
                                     go = false;
@@ -463,7 +535,28 @@ to do and ask how to proceed."
                                 .and_then(|p| p.as_str())
                                 .filter(|_| tools::is_edit(&call.name))
                                 .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
-                            let (out, is_error, was_cancelled) = if call.name.starts_with("mcp__") {
+                            let (out, is_error, was_cancelled) = if let Some(b) = web {
+                                tokio::select! {
+                                    r = b.run(session_id, &call.name, &call.args) => match r {
+                                        Ok((text, image)) => {
+                                            images.extend(image);
+                                            (text, false, false)
+                                        }
+                                        Err(e) => (format!("Error: {e}"), true, false),
+                                    },
+                                    _ = cancel.notified() => ("Cancelled by user.".into(), true, true),
+                                }
+                            } else if web::handles(&call.name) && web_on {
+                                tokio::select! {
+                                    r = web::run(&self.http, &c.base, &c.key, &call.name, &call.args) => match r {
+                                        Ok(text) => (text, false, false),
+                                        Err(e) => (format!("Error: {e}"), true, false),
+                                    },
+                                    _ = cancel.notified() => ("Cancelled by user.".into(), true, true),
+                                }
+                            } else if !tools_on {
+                                (format!("Error: tool {} is not available here", call.name), true, false)
+                            } else if call.name.starts_with("mcp__") {
                                 mcp.call(&call.name, &call.args, cancel).await
                             } else if call.name == "skill" && tools_on {
                                 match skills::run(&skills, &call.args) {
@@ -492,8 +585,12 @@ to do and ask how to proceed."
                         }
                     }
                 };
+                if !is_error {
+                    images.extend(tools::image_of(&folder, &call.name, &call.args));
+                }
                 results.push(Part::ToolResult { id: call.id, content, is_error });
             }
+            results.append(&mut images); // gambar ikut pesan "tool" yang sama, setelah semua hasil
             self.save(session_id, "tool", &results, emit)?;
             last_results = results;
             if stopped {
@@ -521,6 +618,7 @@ to do and ask how to proceed."
             .iter()
             .map(|p| match p {
                 Part::ToolResult { content, .. } => estimate_tokens(content),
+                Part::Image { .. } => 1500,
                 _ => 0,
             })
             .sum();
@@ -536,17 +634,22 @@ to do and ask how to proceed."
         )?;
         let project = s.kind == "project";
         let tools_on = project && self.tools_enabled();
-        let files = if project { instructions::load(Path::new(&s.folder)) } else { vec![] };
+        let files = if project { instructions::peek(Path::new(&s.folder)) } else { vec![] };
         let info: Vec<InstructionInfo> = files
             .iter()
             .map(|f| InstructionInfo { path: f.path.clone(), scope: f.scope.clone(), tokens: estimate_tokens(&f.content) })
             .collect();
         let instruction_tokens: u32 = info.iter().map(|i| i.tokens).sum();
-        let system_tokens = estimate_tokens(&build_system_with(project.then_some(s.folder.as_str()), &[], tools_on, s.permission == "plan"));
+        let web_on = self.tools_enabled();
+        let system_tokens = estimate_tokens(&build_system_with(project.then_some(s.folder.as_str()), &[], web_on, s.permission == "plan"));
         let skills = if tools_on { skills::list(Some(Path::new(&s.folder))) } else { vec![] };
         let system_tokens = system_tokens + if skills.is_empty() { 0 } else { estimate_tokens(&skills::prompt(&skills)) };
-        let tool_tokens = if tools_on { tools_tokens() + self.mcp_tool_tokens() } else { 0 };
-        let message_tokens: u32 = self.history(session_id, tools_on)?.iter().map(message_tokens).sum();
+        let tool_tokens = match (tools_on, web_on) {
+            (true, _) => tools_tokens() + self.mcp_tool_tokens(),
+            (false, true) => defs_tokens(web::definitions().into_iter().chain([ask::definition()])),
+            _ => 0,
+        };
+        let message_tokens: u32 = self.history(session_id, web_on)?.iter().map(message_tokens).sum();
         let estimated = system_tokens + instruction_tokens + tool_tokens + message_tokens;
         let window = match (&s.provider_id, &s.model) {
             (Some(p), Some(m)) => self.window_for(p, m),
@@ -564,5 +667,23 @@ to do and ask how to proceed."
             message_tokens,
             instructions: info,
         })
+    }
+}
+
+#[cfg(test)]
+mod image_limit_tests {
+    use super::*;
+
+    #[test]
+    fn keeps_user_images_first_then_newest() {
+        let img = |n: &str| Part::Image { name: n.into(), media_type: "image/png".into(), data: n.into() };
+        let msg = |role: &str, parts| ChatMessage { role: role.into(), parts };
+        let mut h = vec![msg("user", vec![img("mine")]), msg("tool", vec![img("old"), img("mid")]), msg("tool", vec![img("new")])];
+        limit_images(&mut h, 2);
+        let kept: Vec<_> = h.iter().flat_map(|m| &m.parts).filter_map(|p| match p {
+            Part::Image { name, .. } => Some(name.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(kept, ["mine", "new"]);
     }
 }
