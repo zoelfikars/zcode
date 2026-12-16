@@ -7,7 +7,7 @@ export type TermEvent =
 export interface Change { path: string; oldPath: string | null; status: string; staged: boolean }
 export interface Commit { hash: string; parents: string[]; author: string; time: number; refs: string[]; subject: string }
 export interface RewindPreview { files: { path: string; action: 'restore' | 'delete'; changedSince: boolean }[]; commands: number }
-export type PermissionMode = 'ask' | 'accept_edits' | 'bypass';
+export type PermissionMode = 'ask' | 'plan' | 'accept_edits' | 'bypass';
 export type Kind = 'openai' | 'anthropic';
 
 export interface Provider { id: string; name: string; kind: Kind; baseUrl: string; hasKey: boolean }
@@ -15,6 +15,7 @@ export interface Model { providerId: string; id: string; contextWindow: number; 
 export interface Session { id: string; title: string; folder: string; providerId: string | null; model: string | null; createdAt: number; updatedAt: number; kind: SessionKind; permission: PermissionMode }
 export type Part =
   | { type: 'text'; text: string }
+  | { type: 'thinking'; text: string }
   | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> | string }
   | { type: 'tool_result'; id: string; content: string; isError: boolean }
   | { type: 'summary'; text: string }
@@ -32,6 +33,7 @@ export interface PermissionRequest { id: string; toolCallId: string; tool: strin
 export type TurnEvent =
   | { type: 'saved'; message: Message }
   | { type: 'delta'; text: string }
+  | { type: 'reasoning'; text: string }
   | { type: 'usage'; input: number; output: number }
   | { type: 'permission'; request: PermissionRequest }
   | { type: 'status'; text: string }

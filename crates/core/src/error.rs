@@ -12,6 +12,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("HTTP {status}: {message}")]
+    Api { status: u16, message: String, retry_after: Option<u64> },
     #[error("{0}")]
     Msg(String),
 }

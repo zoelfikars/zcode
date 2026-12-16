@@ -1,10 +1,11 @@
 //! Satu giliran chat = loop agent: stream jawaban, kalau model memanggil tool maka (minta izin lalu)
 //! jalankan, kirim hasilnya balik, ulangi sampai model selesai, dibatalkan, atau kena batas langkah.
 
+use crate::retry::{self, Attempt, Failure, Request};
 use crate::context::{estimate_tokens, DEFAULT_WINDOW};
 use crate::db::{new_id, Core};
 use crate::error::{Error, Result};
-use crate::provider::{self, ChatMessage, Event, Part, ToolCall};
+use crate::provider::{ChatMessage, Part, ToolCall};
 use crate::tools;
 use crate::types::*;
 use crate::{instructions, secrets};
@@ -17,6 +18,7 @@ use tokio::sync::{oneshot, Notify};
 /// Batas putaran model↔tool dalam satu giliran, supaya loop tidak liar.
 const MAX_STEPS: usize = 25;
 /// Kompaksi otomatis dijalankan sebelum giliran baru kalau context sudah segini penuh.
+const MAX_TURN_COMPACTIONS: u32 = 3;
 pub const AUTO_COMPACT_RATIO: f64 = 0.85;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -45,6 +47,8 @@ pub enum TurnEvent {
     Saved { message: Message },
     /// Potongan teks jawaban yang sedang mengalir.
     Delta { text: String },
+    /// Potongan penalaran model (ditampilkan terpisah dari jawaban).
+    Reasoning { text: String },
     Usage { input: u32, output: u32 },
     /// Menunggu keputusan user (jawab lewat `Core::respond_permission`).
     Permission { request: PermissionRequest },
@@ -65,8 +69,19 @@ explain what you wanted to do and ask how to proceed. Keep shell commands non-in
 
 const CHAT_PROMPT: &str = "You are zcode, a helpful AI assistant. Answer concisely and use Markdown for formatting.";
 
+/// Ditambahkan ke system prompt saat mode "plan": riset & rencanakan saja, jangan ubah apa pun.
+const PLAN_PROMPT: &str = "\nPlan mode is active: you are in research and planning mode, NOT in execution mode. \
+Do NOT modify anything: edit, write and bash are blocked (only read, glob and grep work). \
+Explore the project, think through the problem step by step, then present a clear step-by-step plan with the \
+files and changes involved. End by asking the user to review the plan and switch out of plan mode when they \
+want you to execute it.";
+
 /// `folder = None` untuk chat biasa: prompt polos tanpa folder, tools, atau instruksi project.
 pub fn build_system(folder: Option<&str>, files: &[InstructionFile], tools_on: bool) -> String {
+    build_system_with(folder, files, tools_on, false)
+}
+
+fn build_system_with(folder: Option<&str>, files: &[InstructionFile], tools_on: bool, plan: bool) -> String {
     let Some(folder) = folder else { return CHAT_PROMPT.to_string() };
     let shell = if cfg!(windows) { "PowerShell" } else { "sh" };
     let mut s = format!(
@@ -76,6 +91,11 @@ pub fn build_system(folder: Option<&str>, files: &[InstructionFile], tools_on: b
     if tools_on {
         s.push('\n');
         s.push_str(TOOLS_PROMPT);
+        s.push('\n');
+    }
+    if plan {
+        s.push('\n');
+        s.push_str(PLAN_PROMPT);
         s.push('\n');
     }
     for f in files {
@@ -93,6 +113,7 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
             Part::File { path, content } => estimate_tokens(path) + estimate_tokens(content),
             Part::ToolCall { name, args, .. } => estimate_tokens(name) + estimate_tokens(&args.to_string()),
             Part::ToolResult { content, .. } => estimate_tokens(content),
+            Part::Thinking { .. } => 0,
         })
         .sum::<u32>()
 }
@@ -145,12 +166,18 @@ impl Core {
     fn auto_allowed(&self, session_id: &str, tool: &str) -> Result<bool> {
         let mode = self.get_session(session_id)?.permission;
         let by_mode = match mode.as_str() {
+            // plan: tidak ada yang jalan otomatis; semua tool pengubah juga diblokir di bawah
             "bypass" => true,
             "accept_edits" => tools::is_edit(tool),
             _ => false,
         };
         let always = self.always.lock().expect("always mutex").get(session_id).is_some_and(|s| s.contains(tool));
         Ok(by_mode || always)
+    }
+
+    /// Mode "plan": tool pengubah file/perintah diblokir, bukan ditanyakan.
+    fn plan_blocked(&self, session_id: &str, tool: &str) -> Result<bool> {
+        Ok(self.get_session(session_id)?.permission == "plan" && tools::is_mutating(tool))
     }
 
     async fn ask(
@@ -235,6 +262,7 @@ impl Core {
             return Err(Error::msg("pesan kosong"));
         }
         let session = self.get_session(session_id)?;
+        let plan = session.permission == "plan";
         let project = session.kind == "project";
         if project && session.folder.trim().is_empty() {
             return Err(Error::msg("pilih folder project dulu sebelum mengirim pesan"));
@@ -245,13 +273,9 @@ impl Core {
         let c = self.conn_info(&session)?;
 
         // Kompaksi otomatis sebelum pesan baru masuk, supaya request tidak melewati batas context.
-        let (last_in, last_out): (u32, u32) = self.conn().query_row(
-            "SELECT last_input, last_output FROM sessions WHERE id=?1",
-            [session_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
         let window = self.window_for(&c.provider_id, &c.model);
-        if last_in > 0 && (last_in + last_out) as f64 >= window as f64 * AUTO_COMPACT_RATIO {
+        let limit = (window as f64 * AUTO_COMPACT_RATIO) as u32;
+        if self.history(session_id, true)?.len() >= 2 && self.used_tokens(session_id, &[])? >= limit {
             emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
             if !self.compact_inner(session_id, cancel, emit).await? {
                 // dibatalkan saat kompaksi
@@ -277,35 +301,49 @@ impl Core {
         let tools_on = project && self.tools_enabled();
         let defs = if tools_on { tools::definitions() } else { vec![] };
         let files = if project { instructions::load(Path::new(&session.folder)) } else { vec![] };
-        let system = build_system(project.then_some(session.folder.as_str()), &files, tools_on);
+        let system = build_system_with(project.then_some(session.folder.as_str()), &files, tools_on, plan);
         let folder = PathBuf::from(&session.folder);
 
+        let mut compactions = 0;
+        let mut overflow_retried = false;
+        let mut last_results: Vec<Part> = Vec::new();
         for step in 0..MAX_STEPS {
+            // Di tengah loop tool context juga bisa penuh: rangkum dulu, lalu lanjutkan tugasnya.
+            if step > 0 && compactions < MAX_TURN_COMPACTIONS && self.used_tokens(session_id, &last_results)? >= limit {
+                compactions += 1;
+                emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
+                match self.compact_mid_turn(session_id, cancel, emit).await {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(()),
+                    // Gagal merangkum bukan alasan menghentikan tugas; coba lanjut apa adanya.
+                    Err(e) => emit(TurnEvent::Status { text: format!("Compaction failed: {e}") }),
+                }
+            }
+            last_results.clear();
+
             let history = self.history(session_id, tools_on)?;
-            let mut answer = String::new();
-            let mut usage: Option<(u32, u32)> = None;
-            let result = provider::stream_chat(
-                &self.http,
-                c.kind,
-                &c.base,
-                &c.key,
-                &c.model,
-                &system,
-                &history,
-                &defs,
-                cancel,
-                &mut |ev| match ev {
-                    Event::Delta(t) => {
-                        answer.push_str(&t);
-                        emit(TurnEvent::Delta { text: t });
+            let request = Request {
+                kind: c.kind,
+                base: &c.base,
+                key: &c.key,
+                model: &c.model,
+                system: &system,
+                messages: &history,
+                tools: &defs,
+            };
+            let Attempt { result, answer, reasoning, usage } = self.stream_retry(&request, cancel, true, emit).await;
+
+            // Provider menolak karena context penuh (perkiraan window meleset): rangkum lalu ulangi.
+            if let Err(e) = &result {
+                if !overflow_retried && answer.is_empty() && retry::classify(e) == Failure::Overflow {
+                    overflow_retried = true;
+                    emit(TurnEvent::Status { text: "Context limit reached — compacting and retrying…".into() });
+                    if !self.compact_mid_turn(session_id, cancel, emit).await? {
+                        return Ok(());
                     }
-                    Event::Usage { input, output } => {
-                        usage = Some((input, output));
-                        emit(TurnEvent::Usage { input, output });
-                    }
-                },
-            )
-            .await;
+                    continue;
+                }
+            }
 
             // Simpan apa pun yang sudah diterima, juga saat error di tengah stream atau dibatalkan.
             let (calls, cancelled, err) = match result {
@@ -313,6 +351,9 @@ impl Core {
                 Err(e) => (vec![], false, Some(e)),
             };
             let mut parts: Vec<Part> = Vec::new();
+            if !reasoning.is_empty() {
+                parts.push(Part::Thinking { text: reasoning });
+            }
             if !answer.is_empty() {
                 parts.push(Part::Text { text: answer });
             }
@@ -342,44 +383,55 @@ impl Core {
                 let (content, is_error) = if stopped {
                     ("Cancelled by user.".to_string(), true)
                 } else {
-                    let mut go = true;
-                    if tools::needs_permission(&call.name) && !self.auto_allowed(session_id, &call.name)? {
-                        match self.ask(session_id, &call, cancel, emit).await {
-                            Decision::Allow | Decision::Always => {}
-                            Decision::Deny => go = false,
-                            Decision::Cancelled => {
-                                stopped = true;
-                                go = false;
-                            }
-                        }
-                    }
-                    if stopped {
-                        ("Cancelled by user.".to_string(), true)
-                    } else if !go {
+                    if self.plan_blocked(session_id, &call.name)? {
+                        // Mode plan: jangan jalankan, jangan tanya — langsung laporkan ke model.
                         (
-                            "The user denied permission for this action. Do not retry it; explain what you wanted \
-to do and ask how to proceed."
+                            "Blocked: plan mode is active, so tools that change files or run commands are disabled. \
+Present your plan and ask the user to approve it and switch out of plan mode to make changes."
                                 .to_string(),
                             true,
                         )
                     } else {
-                        let checkpoint = call
-                            .args
-                            .get("path")
-                            .and_then(|p| p.as_str())
-                            .filter(|_| tools::is_edit(&call.name))
-                            .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
-                        let (out, is_error, was_cancelled) = exec_tool(&folder, &call, cancel).await;
-                        if let Some(id) = checkpoint.filter(|_| !was_cancelled) {
-                            self.finish_checkpoint(id, is_error);
+                        let mut go = true;
+                        if tools::needs_permission(&call.name) && !self.auto_allowed(session_id, &call.name)? {
+                            match self.ask(session_id, &call, cancel, emit).await {
+                                Decision::Allow | Decision::Always => {}
+                                Decision::Deny => go = false,
+                                Decision::Cancelled => {
+                                    stopped = true;
+                                    go = false;
+                                }
+                            }
                         }
-                        stopped = was_cancelled;
-                        (out, is_error)
+                        if stopped {
+                            ("Cancelled by user.".to_string(), true)
+                        } else if !go {
+                            (
+                                "The user denied permission for this action. Do not retry it; explain what you wanted \
+to do and ask how to proceed."
+                                    .to_string(),
+                                true,
+                            )
+                        } else {
+                            let checkpoint = call
+                                .args
+                                .get("path")
+                                .and_then(|p| p.as_str())
+                                .filter(|_| tools::is_edit(&call.name))
+                                .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
+                            let (out, is_error, was_cancelled) = exec_tool(&folder, &call, cancel).await;
+                            if let Some(id) = checkpoint.filter(|_| !was_cancelled) {
+                                self.finish_checkpoint(id, is_error);
+                            }
+                            stopped = was_cancelled;
+                            (out, is_error)
+                        }
                     }
                 };
                 results.push(Part::ToolResult { id: call.id, content, is_error });
             }
             self.save(session_id, "tool", &results, emit)?;
+            last_results = results;
             if stopped {
                 return Ok(());
             }
@@ -388,6 +440,27 @@ to do and ask how to proceed."
             }
         }
         Ok(())
+    }
+
+    /// Perkiraan isi context untuk request berikutnya: usage terakhir dari API ditambah hasil tool
+    /// yang belum terhitung; tanpa data API dipakai perkiraan dari seluruh riwayat.
+    fn used_tokens(&self, session_id: &str, pending: &[Part]) -> Result<u32> {
+        let (input, output): (u32, u32) = self.conn().query_row(
+            "SELECT last_input, last_output FROM sessions WHERE id=?1",
+            [session_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if input == 0 {
+            return Ok(self.context_usage(session_id)?.used);
+        }
+        let extra: u32 = pending
+            .iter()
+            .map(|p| match p {
+                Part::ToolResult { content, .. } => estimate_tokens(content),
+                _ => 0,
+            })
+            .sum();
+        Ok(input + output + extra)
     }
 
     pub fn context_usage(&self, session_id: &str) -> Result<ContextUsage> {
@@ -405,7 +478,7 @@ to do and ask how to proceed."
             .map(|f| InstructionInfo { path: f.path.clone(), scope: f.scope.clone(), tokens: estimate_tokens(&f.content) })
             .collect();
         let instruction_tokens: u32 = info.iter().map(|i| i.tokens).sum();
-        let system_tokens = estimate_tokens(&build_system(project.then_some(s.folder.as_str()), &[], tools_on));
+        let system_tokens = estimate_tokens(&build_system_with(project.then_some(s.folder.as_str()), &[], tools_on, s.permission == "plan"));
         let tool_tokens = if tools_on { tools_tokens() } else { 0 };
         let message_tokens: u32 = self.history(session_id, tools_on)?.iter().map(message_tokens).sum();
         let estimated = system_tokens + instruction_tokens + tool_tokens + message_tokens;

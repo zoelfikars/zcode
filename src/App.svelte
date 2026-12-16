@@ -19,7 +19,7 @@
     <div class="app">
       <main>
       {#if store.error}
-        <div class="err">
+        <div class="toast">
           <span>{store.error}</span>
           <button onclick={() => (store.error = '')}>✕</button>
         </div>

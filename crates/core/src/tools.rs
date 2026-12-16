@@ -128,6 +128,11 @@ pub fn is_edit(name: &str) -> bool {
     matches!(name, "edit" | "write")
 }
 
+/// Tool yang mengubah apa pun (ditolak di mode "plan").
+pub fn is_mutating(name: &str) -> bool {
+    needs_permission(name)
+}
+
 pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
     let out = match name {
         "read" => read(folder, serde_json::from_value(args.clone())?)?,

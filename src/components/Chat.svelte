@@ -7,6 +7,7 @@
   import Icon from './Icon.svelte';
   import Markdown from './Markdown.svelte';
   import PermissionCard from './PermissionCard.svelte';
+  import Thinking from './Thinking.svelte';
   import ToolCard from './ToolCard.svelte';
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -31,7 +32,7 @@
 
   // Ikuti jawaban yang sedang mengalir, kecuali user scroll ke atas.
   $effect(() => {
-    store.messages.length; store.draft; store.pending;
+    store.messages.length; store.draft; store.liveThinking; store.pending;
     if (stick) tick().then(() => scroller && (scroller.scrollTop = scroller.scrollHeight));
   });
   $effect(() => { store.activeId; stick = true; });
@@ -56,6 +57,9 @@
     window.getSelection()?.removeAllRanges();
     picked = null;
   }
+
+  // Regenerate = kirim ulang pesan user terakhir; jalurnya sama dengan edit, termasuk tanya soal file.
+  const lastPrompt = $derived(store.messages.filter((m) => m.role === 'user' && m.parts[0]?.type !== 'summary').at(-1));
 
   // ---- edit pesan sendiri ----
   let editing = $state<{ id: string; text: string } | null>(null);
@@ -113,7 +117,9 @@
           {:else if m.role === 'assistant'}
             <div class="msg assistant">
               {#each m.parts as p}
-                {#if p.type === 'text'}
+                {#if p.type === 'thinking'}
+                  <Thinking text={p.text} />
+                {:else if p.type === 'text'}
                   <Markdown text={p.text} />
                 {:else if p.type === 'tool_call'}
                   <ToolCard call={p} result={results[p.id]} pending={store.busy} awaiting={store.pending?.toolCallId === p.id} />
@@ -128,10 +134,18 @@
           {/if}
         {/each}
 
+        {#if !store.busy && lastPrompt && !editing}
+          <div class="regen">
+            <button title="Drop the answer to your last message and ask again"
+              onclick={() => lastPrompt && store.editMessage(lastPrompt, lastPrompt.text)}><Icon name="refresh" size={13} /> Regenerate</button>
+          </div>
+        {/if}
+
         {#if store.busy}
           <div class="msg assistant">
+            {#if store.liveThinking}<Thinking text={store.liveThinking} live={!store.draft && !store.pending} />{/if}
             {#if store.draft}<Markdown text={store.draft} streaming />{/if}
-            {#if !store.pending && !store.draft}
+            {#if !store.pending && !store.draft && !store.liveThinking}
               <div class="working"><span class="spin"></span> {store.statusText || 'Working…'}</div>
             {/if}
           </div>

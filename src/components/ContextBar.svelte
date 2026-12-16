@@ -29,15 +29,7 @@
 </script>
 
 {#if ctx}
-  <div class="anchor">
-    <button class="chip" onclick={() => (open = !open)} title="Context usage">
-      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
-        <circle cx="9" cy="9" r={R} fill="none" stroke="var(--line)" stroke-width="2.5" />
-        <circle class="ring {level}" cx="9" cy="9" r={R} fill="none" stroke-width="2.5" stroke-linecap="round"
-          stroke-dasharray="{(C * pct) / 100} {C}" transform="rotate(-90 9 9)" />
-      </svg>
-      {ctx.exact ? '' : '~'}{pct.toFixed(0)}%
-    </button>
+  <div class="anchor">   
     {#if open}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="shield" onclick={() => (open = false)}></div>
@@ -66,5 +58,13 @@
         {/if}
       </div>
     {/if}
+    <button class="chip" onclick={() => (open = !open)} title="Context usage">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <circle cx="9" cy="9" r={R} fill="none" stroke="var(--line)" stroke-width="2.5" />
+        <circle class="ring {level}" cx="9" cy="9" r={R} fill="none" stroke-width="2.5" stroke-linecap="round"
+          stroke-dasharray="{(C * pct) / 100} {C}" transform="rotate(-90 9 9)" />
+      </svg>
+      {ctx.exact ? '' : '~'}{pct.toFixed(0)}%
+    </button>
   </div>
 {/if}

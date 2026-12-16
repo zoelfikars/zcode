@@ -20,6 +20,7 @@
   const a = $derived(store.active);
   const ready = $derived(!!(a?.providerId && a?.model));
   const blocked = $derived(!!store.pending);
+  const planning = $derived(a?.permission === 'plan');
   const hasFolder = $derived(a?.kind === 'project' && !!a.folder);
   const base = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
@@ -179,6 +180,7 @@
         <textarea bind:this={ta} bind:value={store.input} oninput={track} onkeydown={onKey} onkeyup={track} onclick={track} rows="1"
           placeholder={!ready ? 'Select a model to start'
             : blocked ? 'Waiting for your permission…'
+            : planning ? 'Plan mode — the agent will not change anything…'
             : a.kind === 'chat' ? 'Message…  (/ for commands)'
             : hasFolder ? 'Ask about this project…  (@ to tag a file, / for commands)'
             : 'Ask anything — you will pick a project folder when you send'}></textarea>
@@ -201,7 +203,7 @@
             <Icon name="folder" size={14} /> {a.folder ? base(a.folder) : 'Select folder'}
           </button>
           {#if store.branch}<span class="chip static" title="Current git branch"><Icon name="branch" size={14} /> {store.branch}</span>{/if}
-          {#if store.toolsEnabled}<ModeChip />{/if}
+          {#if store.toolsEnabled || planning}<ModeChip />{/if}
         {:else}
           <span class="chip static"><Icon name="chat" size={14} /> Chat</span>
         {/if}
