@@ -145,6 +145,18 @@ fn mcp_remove(s: State<'_, AppState>, id: String) -> Res<()> {
 }
 
 #[tauri::command]
+fn list_skills(folder: Option<String>) -> Vec<zcode_core::skills::Skill> {
+    let folder = folder.filter(|f| !f.trim().is_empty());
+    zcode_core::skills::list(folder.as_deref().map(std::path::Path::new))
+}
+
+#[tauri::command]
+fn create_skill(folder: Option<String>, scope: String, name: String, description: String, body: String) -> Res<String> {
+    let folder = folder.filter(|f| !f.trim().is_empty());
+    zcode_core::skills::create(folder.as_deref().map(std::path::Path::new), &scope, &name, &description, &body)
+}
+
+#[tauri::command]
 fn get_setting(s: State<'_, AppState>, key: String) -> Res<Option<String>> {
     s.core.get_setting(&key)
 }
@@ -187,11 +199,12 @@ async fn send_message(
     session_id: String,
     text: String,
     attachments: Vec<String>,
+    pasted: Vec<zcode_core::paste::Pasted>,
     on_event: Channel<TurnEvent>,
 ) -> Res<()> {
     let cancel = begin(&s, &session_id)?;
     let core = s.core.clone();
-    let res = core.run_turn(&session_id, &text, &attachments, &cancel, |ev| { let _ = on_event.send(ev); }).await;
+    let res = core.run_turn_with(&session_id, &text, &attachments, &pasted, &cancel, |ev| { let _ = on_event.send(ev); }).await;
     end(&s, &session_id);
     res
 }
@@ -368,6 +381,8 @@ fn main() {
             list_tools,
             list_commands,
             create_command,
+            list_skills,
+            create_skill,
             mcp_list,
             mcp_add,
             mcp_connect,

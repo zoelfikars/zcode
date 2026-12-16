@@ -144,9 +144,28 @@
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
   }
 
+  function onPaste(e: ClipboardEvent) {
+    const files = [...(e.clipboardData?.files ?? [])];
+    if (!files.length) return; // teks biasa: biarkan textarea yang menangani
+    // Menyalin sel/teks dari aplikasi lain sering ikut membawa gambar tiruannya; utamakan teksnya.
+    if (e.clipboardData!.getData('text/plain') && files.every((f) => f.type.startsWith('image/'))) return;
+    e.preventDefault();
+    void store.addFiles(files);
+  }
+
+  let dragging = $state(false);
+  const hasFiles = (e: DragEvent) => !!e.dataTransfer?.types.includes('Files');
+
+  function onDrop(e: DragEvent) {
+    dragging = false;
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    void store.addFiles([...e.dataTransfer!.files]);
+  }
+
   function send() {
     const t = store.input.trim();
-    if (!t) return;
+    if (!t && !store.pasted.length) return;
     // "/nama" yang persis cocok dengan satu command dijalankan, bukan dikirim ke model.
     const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(t);
     const cmd = m && a ? matchCommands(m[1], a.kind, custom).find((c) => c.name === m[1].toLowerCase()) : undefined;
@@ -192,8 +211,22 @@
         </div>
       {/if}
 
-      <div class="cbox">
-        <textarea bind:this={ta} bind:value={store.input} oninput={track} onkeydown={onKey} onkeyup={track} onclick={track} rows="1"
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div class="cbox" class:dragging ondrop={onDrop}
+        ondragover={(e) => { if (hasFiles(e)) { e.preventDefault(); dragging = true; } }}
+        ondragleave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) dragging = false; }}>
+        {#if store.pasted.length}
+          <div class="chips">
+            {#each store.pasted as p, i}
+              <span class="pchip" title={p.name}>
+                {#if p.type === 'image'}<img src="data:{p.mediaType};base64,{p.data}" alt={p.name} />
+                {:else}<Icon name="file" size={13} /> <span class="trunc">{p.name}</span>{/if}
+                <button aria-label="Remove {p.name}" onclick={() => store.removePasted(i)}>✕</button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+        <textarea bind:this={ta} bind:value={store.input} onpaste={onPaste} oninput={track} onkeydown={onKey} onkeyup={track} onclick={track} rows="1"
           placeholder={!ready ? 'Select a model to start'
             : blocked ? 'Waiting for your permission…'
             : planning ? 'Plan mode — the agent will not change anything…'
@@ -208,7 +241,7 @@
           {#if store.busy}
             <button class="send stop" onclick={() => store.stop()} title="Stop"><Icon name="stop" size={14} /></button>
           {:else}
-            <button class="send" onclick={send} disabled={!store.input.trim() || !ready} title="Send"><Icon name="up" size={16} /></button>
+            <button class="send" onclick={send} disabled={(!store.input.trim() && !store.pasted.length) || !ready} title="Send"><Icon name="up" size={16} /></button>
           {/if}
         </div>
       </div>
@@ -224,8 +257,8 @@
           <span class="chip static"><Icon name="chat" size={14} /> Chat</span>
         {/if}
         <span class="sp"></span>
-        <ContextBar />
         <ModelPicker />
+        <ContextBar />
       </div>
     </div>
   </footer>

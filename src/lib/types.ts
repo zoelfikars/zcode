@@ -12,6 +12,10 @@ export interface McpStatus {
   id: string; name: string; transport: 'stdio' | 'http'; target: string; enabled: boolean;
   vars: string[]; connected: boolean; tools: string[]; error: string | null;
 }
+export interface Skill { name: string; description: string; scope: 'global' | 'project'; path: string }
+export type Pasted =
+  | { type: 'text'; name: string; content: string }
+  | { type: 'image'; name: string; mediaType: string; data: string };
 export type PermissionMode = 'ask' | 'plan' | 'accept_edits' | 'bypass';
 export type Kind = 'openai' | 'anthropic';
 
@@ -24,7 +28,8 @@ export type Part =
   | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> | string }
   | { type: 'tool_result'; id: string; content: string; isError: boolean }
   | { type: 'summary'; text: string }
-  | { type: 'file'; path: string; content: string };
+  | { type: 'file'; path: string; content: string; pasted?: boolean }
+  | { type: 'image'; name: string; mediaType: string; data: string };
 export interface Message { id: string; role: 'user' | 'assistant' | 'tool'; text: string; parts: Part[]; createdAt: number }
 export interface InstructionInfo { path: string; scope: 'global' | 'project'; tokens: number }
 export interface ContextUsage {

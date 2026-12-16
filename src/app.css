@@ -52,6 +52,7 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: r
 .slist { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 1px; margin-top: 8px; }
 .ghead { display: flex; align-items: center; justify-content: space-between; gap: 6px; background: none; border: none; border-radius: 6px; padding: 8px 10px 4px; color: var(--muted); font-size: 12px; font-weight: 600; text-align: left; width: 100%; }
 .ghead:hover { color: var(--text); }
+.ghead .gtitle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; cursor: pointer; }
 .chev { display: inline-flex; transition: transform .15s; } .chev.closed { transform: rotate(-90deg); }
 .sitem { position: relative; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-radius: 8px; cursor: pointer; }
 .sitem:hover { background: var(--panel); }
@@ -370,7 +371,11 @@ details.tool.wait .ti { color: var(--warn); }
 .titlebar .ttl-input { field-sizing: content; flex: 0 1 auto; min-width: 60px; max-width: 100%; margin-left: -8px; padding: 3px 8px; font-size: 13px; font-weight: 600; border-radius: 7px; }
 
 /* ---------- aksi pesan & kutipan ---------- */
-.msg.user { flex-direction: column; align-items: flex-end; }
+.msg.user { display: flex; align-items: flex-start; gap: 10px; }
+.msg.assistant { display: flex; align-items: flex-start; gap: 10px; }
+.msg.assistant .abody { flex: 1; min-width: 0; }
+.msg.user .mrow { display: flex; align-items: flex-start; gap: 10px; max-width: 100%; }
+.msg.user .ucol { display: flex; flex-direction: column; min-width: 0; max-width: 100%; }
 .mact { display: flex; gap: 2px; margin-top: 2px; opacity: 0; transition: opacity .12s; }
 .msg:hover .mact, .mact:focus-within { opacity: 1; }
 .mact button { display: inline-flex; align-items: center; gap: 4px; background: none; border: none; border-radius: 6px; padding: 2px 7px; color: var(--muted); font-size: 11.5px; }
@@ -428,3 +433,28 @@ details.tool.wait .ti { color: var(--warn); }
 .mform textarea { resize: vertical; font-family: inherit; }
 .mform .arow { display: flex; justify-content: flex-end; gap: 8px; }
 .prow .pinfo { min-width: 0; }
+
+.cbox.dragging { border-color: var(--accent); }
+.chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.pchip { display: inline-flex; align-items: center; gap: 6px; max-width: 220px; padding: 4px 4px 4px 8px; border: 1px solid var(--line2); border-radius: 8px; font-size: 12.5px; background: var(--panel2); }
+.pchip img { height: 44px; max-width: 120px; object-fit: cover; border-radius: 5px; margin-left: -4px; }
+.pchip button { background: none; border: none; color: var(--muted); padding: 0 4px; font-size: 11px; }
+.pchip button:hover { color: var(--text); }
+.uimg { display: block; max-width: min(320px, 100%); max-height: 240px; border-radius: 8px; margin-top: 6px; }
+
+.msg.step { margin-bottom: 12px; }
+.ghdr { display: flex; align-items: center; gap: 8px; max-width: 100%; background: none; border: none; padding: 2px 0; color: var(--muted); font-size: 13.5px; text-align: left; }
+.ghdr:hover { color: var(--text); }
+.gfail { color: #f48771; flex: none; } .gadd { color: #4ec27a; font-weight: 600; flex: none; } .gdel { color: #f48771; font-weight: 600; flex: none; }
+.gchev { display: inline-flex; flex: none; transition: transform .15s; } .gchev.open { transform: rotate(90deg); }
+.tgroup { margin-top: 8px; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.tgroup > .tool { margin: 0; border: none; border-radius: 0; }
+.tgroup > * + * { border-top: 1px solid var(--line); }
+.tgroup > .think { margin: 0; padding: 8px 12px; }
+.plan { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
+.plan ul { list-style: none; margin: 8px 0 0; padding: 0; }
+.plan li { display: flex; align-items: center; gap: 10px; padding: 4px 0; }
+.plan li.completed { color: var(--muted); }
+.pmark { width: 15px; height: 15px; flex: none; display: grid; place-items: center; border: 1px solid var(--line2); border-radius: 50%; }
+.plan li.completed .pmark { background: var(--muted); border-color: var(--muted); color: var(--bg); }
+.plan li.in_progress .pmark:has(.spin) { border: none; }

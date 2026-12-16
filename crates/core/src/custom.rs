@@ -57,14 +57,16 @@ pub fn create(folder: Option<&Path>, scope: &str, name: &str, description: &str,
     create_in(&root, name, description, body)
 }
 
-fn create_in(root: &Path, name: &str, description: &str, body: &str) -> Result<String> {
-    // Nama dibatasi ketat: dipakai sebagai nama file, jadi tidak boleh bisa keluar dari folder commands.
+/// Nama dipakai sebagai nama file/folder, jadi dibatasi ketat supaya tidak bisa keluar dari folder.
+pub(crate) fn check_name(name: &str) -> Result<()> {
     let valid = !name.is_empty()
         && name.len() <= 40
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if !valid {
-        return Err(Error::msg("name may only use a-z, 0-9, - and _ (max 40)"));
-    }
+    if valid { Ok(()) } else { Err(Error::msg("name may only use a-z, 0-9, - and _ (max 40)")) }
+}
+
+fn create_in(root: &Path, name: &str, description: &str, body: &str) -> Result<String> {
+    check_name(name)?;
     if body.trim().is_empty() {
         return Err(Error::msg("prompt is empty"));
     }

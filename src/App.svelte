@@ -4,6 +4,8 @@
   import FolderPrompt from './components/FolderPrompt.svelte';
   import Panel from './components/Panel.svelte';
   import CommandsDialog from './components/CommandsDialog.svelte';
+  import SkillsDialog from './components/SkillsDialog.svelte';
+  import { savePasted, saveTexts } from './lib/drafts';
   import RewindDialog from './components/RewindDialog.svelte';
   import SettingsDialog from './components/SettingsDialog.svelte';
   import Sidebar from './components/Sidebar.svelte';
@@ -11,7 +13,18 @@
   import { store } from './lib/store.svelte';
 
   onMount(() => store.init());
+
+  // Draft disimpan begitu berubah, supaya selamat walau aplikasi ditutup.
+  $effect(() => saveTexts(store.inputs));
+  $effect(() => {
+    const pasted = store.pastedDrafts;
+    if (store.draftsLoaded) void savePasted(pasted);
+  });
 </script>
+
+<svelte:window
+  ondragover={(e) => e.dataTransfer?.types.includes('Files') && e.preventDefault()}
+  ondrop={(e) => e.dataTransfer?.types.includes('Files') && e.preventDefault()} />
 
 <div class="shell">
   <Sidebar />
@@ -36,3 +49,4 @@
 {#if store.folderPrompt}<FolderPrompt />{/if}
 <RewindDialog />
 {#if store.commandsDialog}<CommandsDialog />{/if}
+{#if store.showSkills}<SkillsDialog />{/if}

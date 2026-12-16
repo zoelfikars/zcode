@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, Pasted } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -50,6 +50,9 @@ export const api = {
   mcpConnect: (id: string) => invoke<McpStatus>('mcp_connect', { id }),
   mcpSetEnabled: (id: string, enabled: boolean) => invoke<void>('mcp_set_enabled', { id, enabled }),
   mcpRemove: (id: string) => invoke<void>('mcp_remove', { id }),
+  listSkills: (folder: string | null) => invoke<Skill[]>('list_skills', { folder }),
+  createSkill: (folder: string | null, scope: 'global' | 'project', name: string, description: string, body: string) =>
+    invoke<string>('create_skill', { folder, scope, name, description, body }),
   listTools: () => invoke<ToolInfo[]>('list_tools'),
   getSetting: (key: string) => invoke<string | null>('get_setting', { key }),
   setSetting: (key: string, value: string) => invoke<void>('set_setting', { key, value }),
@@ -62,8 +65,8 @@ export const api = {
   contextUsage: (sessionId: string) => invoke<ContextUsage>('context_usage', { sessionId }),
   gitBranch: (folder: string) => invoke<string | null>('git_branch', { folder }),
 
-  sendMessage: (sessionId: string, text: string, attachments: string[], on: (e: TurnEvent) => void) =>
-    stream('send_message', { sessionId, text, attachments }, on),
+  sendMessage: (sessionId: string, text: string, attachments: string[], pasted: Pasted[], on: (e: TurnEvent) => void) =>
+    stream('send_message', { sessionId, text, attachments, pasted }, on),
   compact: (sessionId: string, on: (e: TurnEvent) => void) => stream('compact_session', { sessionId }, on),
   stop: (sessionId: string) => invoke<void>('stop_generation', { sessionId }),
   respondPermission: (requestId: string, decision: 'allow' | 'always' | 'deny') =>

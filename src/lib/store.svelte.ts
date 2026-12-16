@@ -1,8 +1,10 @@
 import { open } from '@tauri-apps/plugin-dialog';
+import { loadPasted, loadTexts } from './drafts';
 import { api, errText } from './api';
 import { closeSessionTerminals } from './terminals.svelte';
+import { pastedOf, readPasted } from './paste';
 import type {
-  RewindPreview, ToolInfo, ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, SessionKind, TurnEvent,
+  RewindPreview, Pasted, ToolInfo, ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, SessionKind, TurnEvent,
 } from './types';
 
 const SIDEBAR_KEY = 'zcode.sidebar';
@@ -39,12 +41,17 @@ class Store {
   status = $state<Record<string, string>>({});
   /** folder -> daftar file project (untuk @tag) */
   files = $state.raw<Record<string, string[]>>({}); // raw: daftar bisa puluhan ribu item, jangan dibungkus proxy
+  showSkills = $state(false);
   /** Dialog command: panduan atau form buat baru. */
   commandsDialog = $state<'guide' | 'create' | null>(null);
+  /** sessionId -> gambar / file tempelan yang belum dikirim */
+  pastedDrafts = $state.raw<Record<string, Pasted[]>>({});
   /** sessionId -> penalaran respons yang sedang mengalir */
   thinking = $state<Record<string, string>>({});
   /** sessionId -> draft pesan yang belum dikirim */
-  inputs = $state<Record<string, string>>({});
+  inputs = $state<Record<string, string>>(loadTexts());
+  /** Lampiran tersimpan sudah dimuat; sebelum itu jangan menimpanya dengan yang kosong. */
+  draftsLoaded = $state(false);
   error = $state('');
   search = $state('');
   showSettings = $state(false);
@@ -68,6 +75,37 @@ class Store {
   get draft(): string {
     return this.activeId ? (this.running[this.activeId] ?? '') : '';
   }
+  get pasted(): Pasted[] {
+    return this.pastedDrafts[this.activeId ?? ''] ?? [];
+  }
+
+  private setPasted(sessionId: string, items: Pasted[]) {
+    this.pastedDrafts = { ...this.pastedDrafts, [sessionId]: items };
+  }
+
+  /** Dari paste atau drag-and-drop. File yang tidak bisa dipakai dilaporkan, sisanya tetap masuk. */
+  async addFiles(files: File[]) {
+    const id = this.activeId;
+    if (!id) return;
+    for (const file of files) {
+      try {
+        const item = await readPasted(file);
+        const list = this.pastedDrafts[id] ?? [];
+        if (list.length >= 10) {
+          this.error = 'At most 10 attachments per message';
+          break;
+        }
+        this.setPasted(id, [...list, item]);
+      } catch (e) {
+        this.fail(e);
+      }
+    }
+  }
+
+  removePasted(index: number) {
+    if (this.activeId) this.setPasted(this.activeId, this.pasted.filter((_, i) => i !== index));
+  }
+
   /** Penalaran yang sedang mengalir untuk sesi aktif. */
   get liveThinking(): string {
     return this.thinking[this.activeId ?? ''] ?? '';
@@ -118,6 +156,8 @@ class Store {
   }
 
   async init() {
+    this.pastedDrafts = { ...(await loadPasted()), ...this.pastedDrafts };
+    this.draftsLoaded = true;
     try {
       this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
       this.tools = await api.listTools();
@@ -199,6 +239,18 @@ class Store {
     }
   }
 
+  /** Sesi project baru langsung di folder yang dipilih (dipakai tombol + per grup folder di sidebar). */
+  async newSessionIn(folder: string) {
+    try {
+      const d = this.defaultModel();
+      const s = await api.createSession('project', folder, d.providerId, d.model);
+      this.sessions = [s, ...this.sessions];
+      await this.select(s.id);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   async select(id: string) {
     this.activeId = id;
     this.messages = [];
@@ -248,6 +300,7 @@ class Store {
       await api.deleteSession(id);
       closeSessionTerminals(id);
       delete this.inputs[id];
+      this.setPasted(id, []);
       await this.reloadSessions();
       if (this.activeId === id) {
         this.activeId = null;
@@ -413,22 +466,37 @@ class Store {
   async submit() {
     const a = this.active;
     const text = this.input;
-    if (!a || !text.trim() || a.id in this.running) return;
+    const pasted = this.pasted;
+    if (!a || (!text.trim() && !pasted.length) || a.id in this.running) return;
     if (a.kind === 'project' && !a.folder) {
       this.folderPrompt = true;
       return;
     }
     this.input = '';
-    await this.send(a, text);
+    this.setPasted(a.id, []);
+    // Gagal sebelum pesan tersimpan: kembalikan, jangan sampai ketikan dan lampiran hilang.
+    if (!(await this.send(a, text, [], pasted))) {
+      this.inputs[a.id] ||= text;
+      if (!this.pastedDrafts[a.id]?.length) this.setPasted(a.id, pasted);
+    }
   }
 
-  private async send(a: Session, text: string, extraFiles: string[] = []) {
+  /** true kalau pesan user sempat tersimpan. */
+  private async send(a: Session, text: string, extraFiles: string[] = [], pasted: Pasted[] = []): Promise<boolean> {
     let attachments: string[] = [];
     if (a.kind === 'project') {
       await this.loadFiles(a.folder);
       attachments = extractTags(text, new Set([...(this.files[a.folder] ?? []), ...extraFiles]));
     }
-    await this.run(a.id, (on) => api.sendMessage(a.id, text, attachments, on));
+    let saved = false;
+    await this.run(a.id, (on) =>
+      api.sendMessage(a.id, text, attachments, pasted, (e) => {
+        // ringkasan kompaksi juga berperan "user", tapi bukan pesan yang dikirim
+        if (e.type === 'saved' && e.message.role === 'user' && e.message.parts[0]?.type !== 'summary') saved = true;
+        on(e);
+      }),
+    );
+    return saved;
   }
 
   // ---- edit pesan ----
@@ -438,7 +506,7 @@ class Store {
   /** true kalau edit diterima (langsung dikirim ulang, atau menunggu pilihan di dialog). */
   async editMessage(message: Message, text: string): Promise<boolean> {
     const a = this.active;
-    if (!a || !text.trim() || a.id in this.running) return false;
+    if (!a || (!text.trim() && !pastedOf(message).length) || a.id in this.running) return false;
     // Dicek sebelum riwayat dipotong, supaya teks tidak hilang karena belum bisa dikirim.
     if (!a.providerId || !a.model) {
       this.error = 'Select a model first';
@@ -467,12 +535,13 @@ class Store {
       this.fail(e);
       return;
     }
-    const before = (await api.getMessages(sessionId)).length;
-    const previous = message.parts.flatMap((p) => (p.type === 'file' ? [p.path] : []));
+    const previous = message.parts.flatMap((p) => (p.type === 'file' && !p.pasted ? [p.path] : []));
     const present = new Set(this.files[a.folder] ?? []);
-    await this.send(a, text, previous.filter((p) => present.has(p)));
-    // Gagal terkirim (mis. lampiran sudah tidak ada): jangan sampai teksnya hilang.
-    if ((await api.getMessages(sessionId)).length === before) this.inputs[sessionId] = text;
+    const pasted = pastedOf(message);
+    if (!(await this.send(a, text, previous.filter((p) => present.has(p)), pasted))) {
+      this.inputs[sessionId] = text;
+      this.setPasted(sessionId, pasted);
+    }
   }
 
   /** Dari alert: pilih folder, lalu lanjutkan pengiriman yang tertunda. */
