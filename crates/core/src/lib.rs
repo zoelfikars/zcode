@@ -10,6 +10,7 @@ pub mod git;
 pub mod gitview;
 pub mod instructions;
 pub mod provider;
+pub mod retry;
 pub mod rewind;
 pub mod secrets;
 pub mod tools;

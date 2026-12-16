@@ -65,8 +65,8 @@
   <aside class="side">
     <div class="nav">
       <div class="navtop" data-tauri-drag-region>
-        <button class="icon-btn" title="Hide sidebar" onclick={() => store.toggleSidebar()}><Icon name="panel" size={15} /></button>
         <label class="nav-item search"><Icon name="search" /><input placeholder="Search" bind:value={store.search} /></label>
+        <button class="icon-btn" title="Hide sidebar" onclick={() => store.toggleSidebar()}><Icon name="panel" size={15} /></button>
       </div>
     </div>
 

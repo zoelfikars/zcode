@@ -49,6 +49,7 @@ pub struct Core {
     pub(crate) pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::chat::Decision>>>,
     /// Tool yang sudah "always allow" per sesi (hanya di memori).
     pub(crate) always: Mutex<HashMap<String, HashSet<String>>>,
+    pub(crate) retry_base_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Core {
@@ -64,7 +65,7 @@ impl Core {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default() })
+        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 1000.into() })
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
@@ -328,7 +329,7 @@ impl Core {
     }
 
     pub fn set_session_permission(&self, id: &str, mode: &str) -> Result<()> {
-        if !matches!(mode, "ask" | "accept_edits" | "bypass") {
+        if !matches!(mode, "ask" | "plan" | "accept_edits" | "bypass") {
             return Err(Error::msg(format!("mode izin tidak dikenal: {mode}")));
         }
         self.conn().execute("UPDATE sessions SET permission=?2 WHERE id=?1", params![id, mode])?;
@@ -368,9 +369,15 @@ impl Core {
         };
         let msgs = rows.into_iter().map(|(role, parts)| {
             let raw: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
-            let parts = raw.into_iter().filter_map(|v| serde_json::from_value::<Part>(v).ok()).collect();
+            let parts = raw
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<Part>(v).ok())
+                .filter(|p| !matches!(p, Part::Thinking { .. }))
+                .collect();
             ChatMessage { role, parts }
         })
+        // pesan yang isinya hanya penalaran (mis. dihentikan di tengah jalan) tidak boleh terkirim kosong
+        .filter(|m: &ChatMessage| !m.parts.is_empty())
         .collect::<Vec<_>>();
         // Mulai dari ringkasan kompaksi terakhir; pesan sebelumnya tetap tampil di UI tapi tidak dikirim.
         let start = msgs.iter().rposition(|m| m.parts.iter().any(|p| matches!(p, Part::Summary { .. }))).unwrap_or(0);

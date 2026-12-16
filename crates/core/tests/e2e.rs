@@ -34,6 +34,20 @@ fn reply(body: &str) -> String {
             r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9}}"#,
         ]);
     }
+    if text.contains("tugas-besar") {
+        // usage mendekati window 32000: langkah berikutnya harus merangkum dulu
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"big1","function":{"name":"read","arguments":"{\"path\":\"notes.txt\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":30000,"completion_tokens":20}}"#,
+        ]);
+    }
+    if text.contains("mikir") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"reasoning_content":"RAHASIA-PIKIRAN"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"Jawaban."}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9}}"#,
+        ]);
+    }
     if text.contains("tulis file") {
         return sse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","function":{"name":"write","arguments":"{\"path\":\"out.txt\","}}]}}]}"#,
@@ -61,6 +75,31 @@ fn reply(body: &str) -> String {
         r#"{"choices":[{"delta":{"content":"dunia"}}]}"#,
         r#"{"choices":[],"usage":{"prompt_tokens":42,"completion_tokens":7}}"#,
     ])
+}
+
+/// Gangguan tiruan, dipilih dari pesan terakhir: "kena-429" (dua kali), "kunci-salah" (selalu),
+/// "kepenuhan" (sekali).
+fn failure(body: &str, bodies: &Bodies) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let text = v["messages"].as_array()?.last()?["content"].as_str()?.to_string();
+    if text.contains("<conversation>") {
+        return None;
+    }
+    let seen = |mark: &str| bodies.lock().unwrap().iter().filter(|b| b.contains(mark)).count();
+    let http = |status: &str, msg: &str| {
+        let json = format!("{{\"error\":{{\"message\":\"{msg}\"}}}}");
+        format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}", json.len())
+    };
+    if text.contains("kena-429") && seen("kena-429") <= 2 {
+        return Some(http("429 Too Many Requests", "rate limited"));
+    }
+    if text.contains("kunci-salah") {
+        return Some(http("401 Unauthorized", "bad key"));
+    }
+    if text.contains("kepenuhan") && seen("kepenuhan") <= 1 {
+        return Some(http("400 Bad Request", "context_length_exceeded"));
+    }
+    None
 }
 
 async fn mock(listener: TcpListener, bodies: Bodies) {
@@ -91,6 +130,11 @@ async fn mock(listener: TcpListener, bodies: Bodies) {
             } else if first.starts_with("POST /v1/chat/completions") {
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
                 bodies.lock().unwrap().push(body.clone());
+                if let Some(error) = failure(&body, &bodies) {
+                    s.write_all(error.as_bytes()).await.unwrap();
+                    let _ = s.shutdown().await;
+                    return;
+                }
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 s.write_all(head.as_bytes()).await.unwrap();
                 s.write_all(reply(&body).as_bytes()).await.unwrap();
@@ -115,6 +159,7 @@ async fn setup(tag: &str) -> Env {
     let bodies: Bodies = Default::default();
     tokio::spawn(mock(listener, bodies.clone()));
     let core = Core::open(&tmp.join("test.db")).unwrap();
+    core.set_retry_base_ms(5);
     let p = core.add_provider("mock", Kind::OpenAi, &format!("http://127.0.0.1:{port}/v1/"), "test-key").unwrap();
     core.refresh_models(&p.id).await.unwrap();
     let s = core.create_session("project", project.to_str(), Some(&p.id), Some("alpha-1")).unwrap();
@@ -254,6 +299,21 @@ async fn permissions_allow_deny_always_cancel() {
     assert!(out.exists());
     std::fs::remove_file(&out).unwrap();
     e.core.reset_permissions(&e.s.id);
+
+    // plan: write diblokir (tidak ditanya, tidak dieksekusi), even dengan always-allow; system prompt bilang plan mode
+    e.core.set_session_permission(&e.s.id, "plan").unwrap();
+    let evs = e.turn_with("tulis file", |_, _| Some(Decision::Allow), Arc::new(Notify::new())).await;
+    no_error(&evs);
+    assert_eq!(count_perm(&evs), 0);
+    assert!(!out.exists());
+    {
+        let b = e.bodies.lock().unwrap();
+        assert!(b.last().unwrap().contains("Plan mode is active"));
+    }
+    let msgs = e.core.get_messages(&e.s.id).unwrap();
+    assert!(msgs.iter().rev().find(|m| m.role == "tool").unwrap().parts[0]["content"].as_str().unwrap().contains("plan mode"));
+    // keluar dari plan mode -> jalan lagi
+    e.core.set_session_permission(&e.s.id, "ask").unwrap();
 
     // accept_edits: write otomatis; mode dibaca ulang tiap tool call
     e.core.set_session_permission(&e.s.id, "accept_edits").unwrap();
@@ -455,5 +515,75 @@ async fn edit_rewinds_history_and_optionally_files() {
     assert_eq!(core.rewind_preview(&e.s.id, &m).unwrap().files[0].action, "restore");
     core.rewind(&e.s.id, &m, true).unwrap();
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "asli");
+    e.cleanup();
+}
+
+fn statuses(evs: &[TurnEvent]) -> Vec<String> {
+    evs.iter().filter_map(|e| if let TurnEvent::Status { text } = e { Some(text.clone()) } else { None }).collect()
+}
+
+fn summaries(core: &Core, session: &str) -> usize {
+    core.get_messages(session).unwrap().iter().filter(|m| m.parts[0]["type"] == "summary").count()
+}
+
+#[tokio::test]
+async fn transient_errors_are_retried_fatal_ones_are_not() {
+    let e = setup("retry").await;
+    let evs = e.turn("kena-429 tolong").await;
+    no_error(&evs);
+    assert_eq!(deltas(&evs), "Halo dunia");
+    assert_eq!(statuses(&evs).len(), 2, "{:?}", statuses(&evs));
+    assert!(statuses(&evs)[0].contains("429") && statuses(&evs)[0].contains("retrying"));
+    let answers = e.core.get_messages(&e.s.id).unwrap().into_iter().filter(|m| m.role == "assistant").count();
+    assert_eq!(answers, 1);
+
+    let before = e.bodies.lock().unwrap().len();
+    let evs = e.turn("kunci-salah").await;
+    assert!(errors(&evs).iter().any(|m| m.contains("401")), "{:?}", errors(&evs));
+    assert_eq!(e.bodies.lock().unwrap().len(), before + 1, "401 tidak boleh dicoba ulang");
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn overflow_compacts_and_retries() {
+    let e = setup("overflow").await;
+    e.turn("halo").await;
+    let evs = e.turn("kepenuhan sekarang").await;
+    no_error(&evs);
+    assert_eq!(deltas(&evs), "Halo dunia");
+    assert_eq!(summaries(&e.core, &e.s.id), 1);
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("Continue the unfinished task"));
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn long_tool_loop_compacts_midway_and_continues() {
+    let e = setup("midturn").await;
+    let evs = e.turn("tugas-besar").await;
+    no_error(&evs);
+    assert_eq!(summaries(&e.core, &e.s.id), 1);
+    assert_eq!(deltas(&evs), "Halo dunia", "tugas diteruskan sesudah kompaksi");
+    let bodies = e.bodies.lock().unwrap().clone();
+    let summary_request = &bodies[bodies.len() - 2];
+    assert!(summary_request.contains("<conversation>") && summary_request.contains("rahasia-123"));
+    let resumed = bodies.last().unwrap();
+    assert!(resumed.contains("Continue the unfinished task") && !resumed.contains("rahasia-123"), "{resumed}");
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn reasoning_is_streamed_and_stored_but_never_sent_back() {
+    let e = setup("think").await;
+    let evs = e.turn("mikir dulu").await;
+    no_error(&evs);
+    assert!(evs.iter().any(|ev| matches!(ev, TurnEvent::Reasoning { text } if text == "RAHASIA-PIKIRAN")));
+    assert_eq!(deltas(&evs), "Jawaban.");
+    let last = e.core.get_messages(&e.s.id).unwrap().pop().unwrap();
+    assert_eq!(last.parts[0]["type"], "thinking");
+    assert_eq!(last.text, "Jawaban.");
+
+    no_error(&e.turn("lanjut").await);
+    let body = e.bodies.lock().unwrap().last().unwrap().clone();
+    assert!(body.contains("Jawaban.") && !body.contains("RAHASIA-PIKIRAN"));
     e.cleanup();
 }

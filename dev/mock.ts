@@ -84,9 +84,12 @@ async function sendMessage(a: Any) {
   messages[s.id].push(um);
   emit(ch, { type: 'saved', message: um });
   await sleep(300);
+  if (a.text.includes('mikir')) {
+    for (const w of 'Pengguna minta saya berpikir. Saya uraikan dulu langkahnya sebelum menjawab.'.match(/\S+\s*/g) ?? []) { emit(ch, { type: 'reasoning', text: w }); await sleep(120); }
+  }
   await streamText(ch, 'Baik, saya buat file `hello.txt` dulu. ');
   const c = call('n' + id(), 'write', { path: 'hello.txt', content: 'halo dari zcode\nbaris kedua\n' });
-  const am = msg('assistant', [T('Baik, saya buat file `hello.txt` dulu. '), c]);
+  const am = msg('assistant', [...(a.text.includes('mikir') ? [{ type: 'thinking', text: 'Pengguna minta saya berpikir. Saya uraikan dulu langkahnya sebelum menjawab.' }] : []), T('Baik, saya buat file `hello.txt` dulu. '), c]);
   messages[s.id].push(am);
   emit(ch, { type: 'saved', message: am });
   const auto = s.permission === 'bypass' || s.permission === 'accept_edits';

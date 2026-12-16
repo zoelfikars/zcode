@@ -5,7 +5,8 @@ use crate::chat::TurnEvent;
 use crate::context::estimate_tokens;
 use crate::db::Core;
 use crate::error::{Error, Result};
-use crate::provider::{self, ChatMessage, Event, Part};
+use crate::provider::{ChatMessage, Part};
+use crate::retry::{self, Failure, Request};
 use tokio::sync::Notify;
 
 const SUMMARY_SYSTEM: &str = "You write precise handoff summaries of software-engineering conversations so work can \
@@ -84,10 +85,30 @@ impl Core {
         Ok(())
     }
 
+    /// Kompaksi di tengah giliran, saat model masih mengerjakan sesuatu.
+    pub(crate) async fn compact_mid_turn(
+        &self,
+        session_id: &str,
+        cancel: &Notify,
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+    ) -> Result<bool> {
+        self.compact_with(session_id, true, cancel, emit).await
+    }
+
     /// `Ok(true)` = ringkasan tersimpan, `Ok(false)` = dibatalkan.
     pub(crate) async fn compact_inner(
         &self,
         session_id: &str,
+        cancel: &Notify,
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+    ) -> Result<bool> {
+        self.compact_with(session_id, false, cancel, emit).await
+    }
+
+    async fn compact_with(
+        &self,
+        session_id: &str,
+        resume: bool,
         cancel: &Notify,
         emit: &mut (impl FnMut(TurnEvent) + Send),
     ) -> Result<bool> {
@@ -98,28 +119,32 @@ impl Core {
             return Err(Error::msg("belum ada yang perlu dikompaksi"));
         }
         let window = self.window_for(&c.provider_id, &c.model);
-        let budget = ((window as f64) * 0.7) as u32;
-        let body = transcript(&history, budget);
-        let prompt = format!("{SUMMARY_PROMPT}\n\n<conversation>\n{body}\n</conversation>");
-
-        let mut summary = String::new();
-        let res = provider::stream_chat(
-            &self.http,
-            c.kind,
-            &c.base,
-            &c.key,
-            &c.model,
-            SUMMARY_SYSTEM,
-            &[ChatMessage::text("user", &prompt)],
-            &[],
-            cancel,
-            &mut |ev| {
-                if let Event::Delta(t) = ev {
-                    summary.push_str(&t);
+        let mut budget = ((window as f64) * 0.7) as u32;
+        // Kalau window ternyata lebih kecil dari perkiraan, permintaan ringkasan pun bisa ditolak:
+        // perkecil transkripnya lalu coba lagi.
+        let mut shrunk = 0;
+        let (res, summary) = loop {
+            let body = transcript(&history, budget);
+            let prompt = [ChatMessage::text("user", &format!("{SUMMARY_PROMPT}\n\n<conversation>\n{body}\n</conversation>"))];
+            let request = Request {
+                kind: c.kind,
+                base: &c.base,
+                key: &c.key,
+                model: &c.model,
+                system: SUMMARY_SYSTEM,
+                messages: &prompt,
+                tools: &[],
+            };
+            let attempt = self.stream_retry(&request, cancel, false, emit).await;
+            match attempt.result {
+                Ok(res) => break (res, attempt.answer),
+                Err(e) if shrunk < 3 && retry::classify(&e) == Failure::Overflow => {
+                    shrunk += 1;
+                    budget /= 2;
                 }
-            },
-        )
-        .await?;
+                Err(e) => return Err(e),
+            }
+        };
         if res.cancelled {
             return Ok(false);
         }
@@ -127,7 +152,12 @@ impl Core {
         if summary.is_empty() {
             return Err(Error::msg("model tidak menghasilkan ringkasan"));
         }
-        self.save(session_id, "user", &[Part::Summary { text: summary }], emit)?;
+        let mut parts = vec![Part::Summary { text: summary }];
+        if resume {
+            // Tampilan hanya melihat ringkasan; model butuh ajakan untuk meneruskan pekerjaan.
+            parts.push(Part::Text { text: "Continue the unfinished task from where you left off.".into() });
+        }
+        self.save(session_id, "user", &parts, emit)?;
         // Usage lama sudah tidak berlaku; bar context kembali ke estimasi sampai respons berikutnya.
         self.conn().execute("UPDATE sessions SET last_input=0, last_output=0 WHERE id=?1", [session_id])?;
         Ok(true)

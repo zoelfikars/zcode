@@ -39,6 +39,8 @@ class Store {
   status = $state<Record<string, string>>({});
   /** folder -> daftar file project (untuk @tag) */
   files = $state.raw<Record<string, string[]>>({}); // raw: daftar bisa puluhan ribu item, jangan dibungkus proxy
+  /** sessionId -> penalaran respons yang sedang mengalir */
+  thinking = $state<Record<string, string>>({});
   /** sessionId -> draft pesan yang belum dikirim */
   inputs = $state<Record<string, string>>({});
   error = $state('');
@@ -63,6 +65,10 @@ class Store {
   }
   get draft(): string {
     return this.activeId ? (this.running[this.activeId] ?? '') : '';
+  }
+  /** Penalaran yang sedang mengalir untuk sesi aktif. */
+  get liveThinking(): string {
+    return this.thinking[this.activeId ?? ''] ?? '';
   }
   get pending(): PermissionRequest | null {
     return this.activeId ? (this.perm[this.activeId] ?? null) : null;
@@ -346,10 +352,19 @@ class Store {
       case 'saved':
         if (this.activeId === id) this.messages.push(e.message);
         // pesan assistant tersimpan: teks yang sedang mengalir sudah masuk ke dalamnya
-        if (e.message.role === 'assistant') this.running[id] = '';
+        if (e.message.role === 'assistant') {
+          this.running[id] = '';
+          delete this.thinking[id];
+        }
         if (e.message.role === 'tool') delete this.perm[id];
+        delete this.status[id];
+        break;
+      case 'reasoning':
+        delete this.status[id];
+        this.thinking[id] = (this.thinking[id] ?? '') + e.text;
         break;
       case 'delta':
+        delete this.status[id]; // respons mengalir lagi: info "retrying…" sudah basi
         this.running[id] = (this.running[id] ?? '') + e.text;
         break;
       case 'permission':
@@ -368,12 +383,14 @@ class Store {
   private async run(id: string, op: (on: (e: TurnEvent) => void) => Promise<void>) {
     this.error = '';
     this.running[id] = '';
+    delete this.thinking[id];
     try {
       await op((e) => this.handle(id, e));
     } catch (e) {
       this.fail(e);
     }
     delete this.running[id];
+    delete this.thinking[id];
     delete this.perm[id];
     delete this.status[id];
     try {
