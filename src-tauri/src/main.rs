@@ -7,6 +7,7 @@ use tauri::{Manager, State};
 use tokio::sync::Notify;
 use zcode_core::chat::{Decision, TurnEvent};
 use zcode_core::gitview::{self, Change, Commit};
+use zcode_core::mcp::McpStatus;
 use zcode_core::rewind::RewindPreview;
 use zcode_core::types::*;
 use zcode_core::workspace::{self, Entry, TermEvent, Terminal};
@@ -107,6 +108,40 @@ fn create_command(
 ) -> Res<String> {
     let folder = folder.filter(|f| !f.trim().is_empty());
     zcode_core::custom::create(folder.as_deref().map(std::path::Path::new), &scope, &name, &description, &body)
+}
+
+#[tauri::command]
+fn mcp_list(s: State<'_, AppState>) -> Res<Vec<McpStatus>> {
+    s.core.list_mcp()
+}
+
+#[tauri::command]
+async fn mcp_add(
+    s: State<'_, AppState>,
+    name: String,
+    transport: String,
+    target: String,
+    vars: Vec<(String, String)>,
+) -> Res<McpStatus> {
+    let core = s.core.clone();
+    let id = core.add_mcp(&name, &transport, &target, &vars)?;
+    core.connect_mcp(&id).await
+}
+
+#[tauri::command]
+async fn mcp_connect(s: State<'_, AppState>, id: String) -> Res<McpStatus> {
+    let core = s.core.clone();
+    core.connect_mcp(&id).await
+}
+
+#[tauri::command]
+fn mcp_set_enabled(s: State<'_, AppState>, id: String, enabled: bool) -> Res<()> {
+    s.core.set_mcp_enabled(&id, enabled)
+}
+
+#[tauri::command]
+fn mcp_remove(s: State<'_, AppState>, id: String) -> Res<()> {
+    s.core.remove_mcp(&id)
 }
 
 #[tauri::command]
@@ -333,6 +368,11 @@ fn main() {
             list_tools,
             list_commands,
             create_command,
+            mcp_list,
+            mcp_add,
+            mcp_connect,
+            mcp_set_enabled,
+            mcp_remove,
             get_setting,
             set_setting,
             get_messages,

@@ -72,6 +72,7 @@ const settings: Record<string, string> = {};
 const termCh: Record<string, Any> = {};
 let pendingResolve: ((d: string) => void) | null = null;
 
+let mcpServers: Any[] = [];
 const emit = (ch: Any, e: Any) => ch.onmessage?.(e);
 async function streamText(ch: Any, text: string) {
   for (const w of text.match(/\S+\s*/g) ?? []) { emit(ch, { type: 'delta', text: w }); await sleep(25); }
@@ -176,6 +177,11 @@ const handlers: Record<string, (a: Any) => Any> = {
   list_commands: (a) => [
     { name: 'review', description: 'Review perubahan yang belum di-commit', body: 'Review perubahan yang belum di-commit. Fokus: $ARGUMENTS', scope: a.folder ? 'project' : 'global', path: 'C:\\Users\\dev\\Projects\\zcode\\.zcode\\commands\\review.md' },
   ],
+  mcp_list: () => mcpServers,
+  mcp_add: (a) => { const s = { id: id(), name: a.name, transport: a.transport, target: a.target, enabled: true, vars: a.vars.map((v: string[]) => v[0]), connected: true, tools: ['resolve-library-id', 'get-library-docs'], error: null }; mcpServers = [...mcpServers, s]; return s; },
+  mcp_connect: (a) => mcpServers.find((s) => s.id === a.id),
+  mcp_set_enabled: (a) => { mcpServers = mcpServers.map((s) => (s.id === a.id ? { ...s, enabled: a.enabled } : s)); },
+  mcp_remove: (a) => { mcpServers = mcpServers.filter((s) => s.id !== a.id); },
   list_tools: () => [
     { name: 'read', description: 'Read a text file from the project.', needsPermission: false, params: ['path', 'offset', 'limit'] },
     { name: 'edit', description: 'Replace text in a file.', needsPermission: true, params: ['path', 'old_string', 'new_string', 'replace_all'] },

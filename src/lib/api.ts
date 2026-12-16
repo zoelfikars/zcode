@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -44,6 +44,12 @@ export const api = {
   listCommands: (folder: string | null) => invoke<CustomCommand[]>('list_commands', { folder }),
   createCommand: (folder: string | null, scope: 'global' | 'project', name: string, description: string, body: string) =>
     invoke<string>('create_command', { folder, scope, name, description, body }),
+  mcpList: () => invoke<McpStatus[]>('mcp_list'),
+  mcpAdd: (name: string, transport: 'stdio' | 'http', target: string, vars: [string, string][]) =>
+    invoke<McpStatus>('mcp_add', { name, transport, target, vars }),
+  mcpConnect: (id: string) => invoke<McpStatus>('mcp_connect', { id }),
+  mcpSetEnabled: (id: string, enabled: boolean) => invoke<void>('mcp_set_enabled', { id, enabled }),
+  mcpRemove: (id: string) => invoke<void>('mcp_remove', { id }),
   listTools: () => invoke<ToolInfo[]>('list_tools'),
   getSetting: (key: string) => invoke<string | null>('get_setting', { key }),
   setSetting: (key: string, value: string) => invoke<void>('set_setting', { key, value }),

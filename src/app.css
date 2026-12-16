@@ -421,3 +421,10 @@ details.tool.wait .ti { color: var(--warn); }
 .cmds form input, .cmds form textarea, .cmds form select { display: block; width: 100%; margin-top: 4px; }
 .cmds form textarea { resize: vertical; font-family: inherit; }
 .cmds .arow { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
+.mhint { font-size: 12.5px; line-height: 1.5; margin: 0 0 8px; }
+.mform label { display: block; margin-bottom: 10px; font-size: 13px; }
+.mform input, .mform select, .mform textarea { display: block; width: 100%; margin-top: 4px; }
+.mform textarea { resize: vertical; font-family: inherit; }
+.mform .arow { display: flex; justify-content: flex-end; gap: 8px; }
+.prow .pinfo { min-width: 0; }

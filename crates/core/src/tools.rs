@@ -7,6 +7,7 @@ use ignore::WalkBuilder;
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -19,17 +20,17 @@ const MAX_GREP: usize = 150;
 const MAX_GREP_FILE: u64 = 2 * 1024 * 1024;
 
 pub struct ToolDef {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub schema: Value,
 }
 
 pub fn definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
-            name: "read",
+            name: "read".into(),
             description: "Read a text file from the project. Returns lines prefixed with line numbers. \
-Use offset/limit for large files.",
+Use offset/limit for large files.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -41,9 +42,9 @@ Use offset/limit for large files.",
             }),
         },
         ToolDef {
-            name: "glob",
+            name: "glob".into(),
             description: "Find files by glob pattern (e.g. \"**/*.rs\", \"src/**/*.svelte\"). \
-Respects .gitignore. Returns paths relative to the working directory.",
+Respects .gitignore. Returns paths relative to the working directory.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -54,9 +55,9 @@ Respects .gitignore. Returns paths relative to the working directory.",
             }),
         },
         ToolDef {
-            name: "grep",
+            name: "grep".into(),
             description: "Search file contents with a regular expression. Respects .gitignore. \
-Returns matches as path:line: text.",
+Returns matches as path:line: text.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -69,9 +70,9 @@ Returns matches as path:line: text.",
             }),
         },
         ToolDef {
-            name: "edit",
+            name: "edit".into(),
             description: "Replace text in an existing file. old_string must match exactly (including whitespace) and be \
-unique in the file unless replace_all is true. Read the file first. Requires user permission.",
+unique in the file unless replace_all is true. Read the file first. Requires user permission.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -84,9 +85,9 @@ unique in the file unless replace_all is true. Read the file first. Requires use
             }),
         },
         ToolDef {
-            name: "write",
+            name: "write".into(),
             description: "Create a file or overwrite it completely with the given content. Parent folders are created. \
-Prefer edit for small changes to existing files. Requires user permission.",
+Prefer edit for small changes to existing files. Requires user permission.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -97,10 +98,10 @@ Prefer edit for small changes to existing files. Requires user permission.",
             }),
         },
         ToolDef {
-            name: "bash",
+            name: "bash".into(),
             description: "Run a shell command in the working directory and return its output and exit code. \
 On Windows the shell is PowerShell; elsewhere sh. Use for builds, tests, git and other commands. \
-Requires user permission.",
+Requires user permission.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -120,7 +121,7 @@ pub fn is_known(name: &str) -> bool {
 
 /// Tool yang mengubah sesuatu dan karena itu butuh izin (kecuali mode mengizinkan).
 pub fn needs_permission(name: &str) -> bool {
-    matches!(name, "edit" | "write" | "bash")
+    matches!(name, "edit" | "write" | "bash") || name.starts_with("mcp__") // tool luar: selalu minta izin
 }
 
 /// Tool edit file (boleh otomatis di mode "accept_edits").
@@ -709,7 +710,7 @@ pub fn info() -> Vec<ToolInfo> {
             ToolInfo {
                 name: d.name.to_string(),
                 description: d.description.to_string(),
-                needs_permission: needs_permission(d.name),
+                needs_permission: needs_permission(&d.name),
                 params,
             }
         })

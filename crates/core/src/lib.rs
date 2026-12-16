@@ -10,6 +10,7 @@ pub mod error;
 pub mod git;
 pub mod gitview;
 pub mod instructions;
+pub mod mcp;
 pub mod provider;
 pub mod retry;
 pub mod rewind;

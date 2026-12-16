@@ -42,6 +42,12 @@ export const COMMANDS: Command[] = [
     run: () => { store.commandsDialog = 'create'; },
   },
   {
+    name: 'mcp',
+    description: 'Add MCP servers (extra tools for the model)',
+    kinds: ['project'],
+    run: () => { store.showSettings = true; },
+  },
+  {
     name: 'tools',
     description: 'Show the tools the model can use, and turn them on or off',
     kinds: ['project'],

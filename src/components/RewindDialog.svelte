@@ -29,7 +29,7 @@
       </ul>
       {#if changed}<p class="warn">Files marked “edited since” were changed outside those tool calls; restoring overwrites that.</p>{/if}
       {#if ask.preview.commands}
-        <p class="muted">Effects of {ask.preview.commands} command{ask.preview.commands === 1 ? '' : 's'} run with bash cannot be undone.</p>
+        <p class="muted">Effects of {ask.preview.commands} bash command or MCP tool call{ask.preview.commands === 1 ? '' : 's'} cannot be undone.</p>
       {/if}
       <div class="arow">
         <button onclick={cancel}>Cancel</button>

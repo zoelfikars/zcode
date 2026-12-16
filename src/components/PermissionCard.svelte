@@ -10,7 +10,7 @@
 
 {#if req}
   <div class="perm" role="alertdialog" aria-label="Permission request">
-    <div class="ph"><Icon name="shield" size={15} /> <b>{TITLE[req.tool] ?? `Allow ${req.tool}`}?</b>
+    <div class="ph"><Icon name="shield" size={15} /> <b>{TITLE[req.tool] ?? `Allow ${req.tool.replace(/^mcp__(.+?)__/, '$1 · ')}`}?</b>
       {#if req.tool !== 'bash'}<span class="targ trunc">{a.path ?? ''}</span>{/if}
     </div>
     <div class="pb">
@@ -27,7 +27,7 @@
     </div>
     <div class="pa">
       <button class="primary" onclick={() => store.respond('allow')}>Allow</button>
-      <button onclick={() => store.respond('always')} title="Applies to this session until you switch back to Ask">Always allow {req.tool}</button>
+      <button onclick={() => store.respond('always')} title="Applies to this session until you switch back to Ask">Always allow {req.tool.replace(/^mcp__(.+?)__/, '$1 · ')}</button>
       <button class="danger" onclick={() => store.respond('deny')}>Deny</button>
     </div>
   </div>

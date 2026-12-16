@@ -50,6 +50,9 @@ pub struct Core {
     /// Tool yang sudah "always allow" per sesi (hanya di memori).
     pub(crate) always: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) retry_base_ms: std::sync::atomic::AtomicU64,
+    /// Koneksi MCP yang masih hidup dan error terakhirnya, per id server.
+    pub(crate) mcp: Mutex<HashMap<String, std::sync::Arc<crate::mcp::McpClient>>>,
+    pub(crate) mcp_errors: Mutex<HashMap<String, String>>,
 }
 
 impl Core {
@@ -61,11 +64,12 @@ impl Core {
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         conn.execute_batch(SCHEMA)?;
         conn.execute_batch(crate::rewind::SCHEMA)?;
+        conn.execute_batch(crate::mcp::SCHEMA)?;
         // Migrasi ringan; error "duplicate column" diabaikan. (Kolom `tools` lama dibiarkan tak terpakai.)
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 1000.into() })
+        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 1000.into(), mcp: Default::default(), mcp_errors: Default::default() })
     }
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {

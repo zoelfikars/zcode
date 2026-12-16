@@ -2,6 +2,7 @@
   import { errText } from '../lib/api';
   import { store } from '../lib/store.svelte';
   import Icon from './Icon.svelte';
+  import McpSettings from './McpSettings.svelte';
   import type { Kind } from '../lib/types';
 
   let name = $state('');
@@ -65,6 +66,8 @@
       {/each}
     </div>
     </details>
+
+    <McpSettings />
 
     <h3>Providers</h3>
     <div class="plist">
