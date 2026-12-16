@@ -23,7 +23,7 @@
       case 'grep': return `${a.pattern ?? ''}${a.path ? ` in ${a.path}` : ''}`;
       case 'glob': return String(a.pattern ?? '');
       case 'read': return `${a.path ?? ''}${a.offset ? `:${a.offset}` : ''}`;
-      default: return String(a.path ?? '');
+      default: return call.name.startsWith('mcp__') ? JSON.stringify(a) : String(a.path ?? '');
     }
   });
   const denied = $derived(!!result?.isError && /denied permission/i.test(result.content));
@@ -43,7 +43,7 @@
       {:else if state === 'err' || state === 'denied'}<Icon name="x" size={13} />
       {:else}<Icon name={ICON[call.name] ?? 'wrench'} size={13} />{/if}
     </span>
-    <b>{LABEL[call.name] ?? call.name}</b>
+    <b>{LABEL[call.name] ?? call.name.replace(/^mcp__(.+?)__/, '$1 · ')}</b>
     <span class="targ trunc">{summary}</span>
     {#if awaiting}<span class="badge wait">needs permission</span>{/if}
     {#if denied}<span class="badge">denied</span>{/if}

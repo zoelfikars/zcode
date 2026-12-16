@@ -8,6 +8,10 @@ export interface Change { path: string; oldPath: string | null; status: string; 
 export interface Commit { hash: string; parents: string[]; author: string; time: number; refs: string[]; subject: string }
 export interface RewindPreview { files: { path: string; action: 'restore' | 'delete'; changedSince: boolean }[]; commands: number }
 export interface CustomCommand { name: string; description: string; body: string; scope: 'global' | 'project'; path: string }
+export interface McpStatus {
+  id: string; name: string; transport: 'stdio' | 'http'; target: string; enabled: boolean;
+  vars: string[]; connected: boolean; tools: string[]; error: string | null;
+}
 export type PermissionMode = 'ask' | 'plan' | 'accept_edits' | 'bypass';
 export type Kind = 'openai' | 'anthropic';
 

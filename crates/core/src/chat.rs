@@ -121,7 +121,7 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
 fn tools_tokens() -> u32 {
     tools::definitions()
         .iter()
-        .map(|t| estimate_tokens(t.name) + estimate_tokens(t.description) + estimate_tokens(&t.schema.to_string()))
+        .map(|t| estimate_tokens(&t.name) + estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string()))
         .sum()
 }
 
@@ -299,7 +299,21 @@ impl Core {
         }
 
         let tools_on = project && self.tools_enabled();
-        let defs = if tools_on { tools::definitions() } else { vec![] };
+        let mut defs = if tools_on { tools::definitions() } else { vec![] };
+        // Tool MCP mengikuti saklar tools yang sama (dan hanya di sesi project).
+        let mcp = if tools_on {
+            match self.mcp_toolbox(cancel, emit).await? {
+                Some(toolbox) => toolbox,
+                None => return Ok(()), // dibatalkan saat menyambung
+            }
+        } else {
+            Default::default()
+        };
+        defs.extend(mcp.defs.iter().map(|d| tools::ToolDef {
+            name: d.name.clone(),
+            description: d.description.clone(),
+            schema: d.schema.clone(),
+        }));
         let files = if project { instructions::load(Path::new(&session.folder)) } else { vec![] };
         let system = build_system_with(project.then_some(session.folder.as_str()), &files, tools_on, plan);
         let folder = PathBuf::from(&session.folder);
@@ -419,7 +433,11 @@ to do and ask how to proceed."
                                 .and_then(|p| p.as_str())
                                 .filter(|_| tools::is_edit(&call.name))
                                 .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
-                            let (out, is_error, was_cancelled) = exec_tool(&folder, &call, cancel).await;
+                            let (out, is_error, was_cancelled) = if call.name.starts_with("mcp__") {
+                                mcp.call(&call.name, &call.args, cancel).await
+                            } else {
+                                exec_tool(&folder, &call, cancel).await
+                            };
                             if let Some(id) = checkpoint.filter(|_| !was_cancelled) {
                                 self.finish_checkpoint(id, is_error);
                             }
@@ -479,7 +497,7 @@ to do and ask how to proceed."
             .collect();
         let instruction_tokens: u32 = info.iter().map(|i| i.tokens).sum();
         let system_tokens = estimate_tokens(&build_system_with(project.then_some(s.folder.as_str()), &[], tools_on, s.permission == "plan"));
-        let tool_tokens = if tools_on { tools_tokens() } else { 0 };
+        let tool_tokens = if tools_on { tools_tokens() + self.mcp_tool_tokens() } else { 0 };
         let message_tokens: u32 = self.history(session_id, tools_on)?.iter().map(message_tokens).sum();
         let estimated = system_tokens + instruction_tokens + tool_tokens + message_tokens;
         let window = match (&s.provider_id, &s.model) {

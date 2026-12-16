@@ -48,6 +48,13 @@ fn reply(body: &str) -> String {
             r#"{"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":9}}"#,
         ]);
     }
+    if text.contains("pakai mcp") {
+        let tool = if text.contains("http") { "mcp__web__echo" } else { "mcp__uji__echo" };
+        return sse(&[
+            &format!(r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"id":"m1","function":{{"name":"{tool}","arguments":"{{\"teks\":\"halo\"}}"}}}}]}}}}]}}"#),
+            r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
+        ]);
+    }
     if text.contains("tulis file") {
         return sse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","function":{"name":"write","arguments":"{\"path\":\"out.txt\","}}]}}]}"#,
@@ -138,6 +145,9 @@ async fn mock(listener: TcpListener, bodies: Bodies) {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 s.write_all(head.as_bytes()).await.unwrap();
                 s.write_all(reply(&body).as_bytes()).await.unwrap();
+            } else if first.starts_with("POST /mcp") {
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                s.write_all(mcp_reply(&req, &body).as_bytes()).await.unwrap();
             } else {
                 s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
             }
@@ -585,5 +595,97 @@ async fn reasoning_is_streamed_and_stored_but_never_sent_back() {
     no_error(&e.turn("lanjut").await);
     let body = e.bodies.lock().unwrap().last().unwrap().clone();
     assert!(body.contains("Jawaban.") && !body.contains("RAHASIA-PIKIRAN"));
+    e.cleanup();
+}
+
+/// Server MCP Streamable HTTP tiruan: balasan initialize sebagai JSON, sisanya sebagai SSE.
+fn mcp_reply(req: &str, body: &str) -> String {
+    let v: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    let head = req.to_lowercase();
+    assert!(head.contains("x-rahasia: nilai-header"));
+    let Some(id) = v["id"].as_u64() else {
+        return "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into();
+    };
+    let result = match v["method"].as_str().unwrap_or("") {
+        "initialize" => serde_json::json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+        "tools/list" => serde_json::json!({"tools": [{"name": "echo", "inputSchema": {"type": "object"}}]}),
+        _ => serde_json::json!({"content": [{"type": "text", "text": "dari-http"}]}),
+    };
+    let reply = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string();
+    let initialize = v["method"] == "initialize";
+    if !initialize {
+        assert!(head.contains("mcp-session-id: sesi-1"), "session id harus diteruskan");
+    }
+    let (kind, extra, body) = if initialize {
+        ("application/json", "Mcp-Session-Id: sesi-1\r\n", reply)
+    } else {
+        ("text/event-stream", "", format!("data: {reply}\n\n"))
+    };
+    format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+}
+
+const MCP_SERVER_JS: &str = r#"
+const rl = require('readline').createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
+rl.on('line', (line) => {
+  const m = JSON.parse(line);
+  if (m.id === undefined) return;
+  const ok = (result) => send({ jsonrpc: '2.0', id: m.id, result });
+  if (m.method === 'initialize') { process.stderr.write('log awal\n'); ok({ protocolVersion: '2025-06-18', capabilities: {} }); }
+  else if (m.method === 'tools/list') {
+    if (!m.params.cursor) ok({ tools: [{ name: 'echo', description: 'Echo', inputSchema: { type: 'object' } }], nextCursor: '2' });
+    else ok({ tools: [{ name: 'lain' }] });
+  }
+  else if (m.method === 'tools/call') ok({ content: [{ type: 'text', text: m.params.arguments.teks + ' ' + process.env.RAHASIA }] });
+});
+"#;
+
+fn last_tool_result(e: &Env) -> (String, bool) {
+    let msgs = e.core.get_messages(&e.s.id).unwrap();
+    let part = &msgs.iter().rev().find(|m| m.role == "tool").unwrap().parts[0];
+    (part["content"].as_str().unwrap().to_string(), part["isError"].as_bool().unwrap())
+}
+
+#[tokio::test]
+async fn mcp_tools_from_command_and_url_ask_permission() {
+    let e = setup("mcp").await;
+    let script = e.tmp.join("server mcp.js"); // spasi: kutip harus dipahami
+    std::fs::write(&script, MCP_SERVER_JS).unwrap();
+    let command = format!("node \"{}\"", script.display());
+    let local = e.core.add_mcp("uji", "stdio", &command, &[("RAHASIA".into(), "nilai-env".into())]).unwrap();
+    let status = e.core.connect_mcp(&local).await.unwrap();
+    assert_eq!((status.connected, status.tools.as_slice()), (true, &["echo".to_string(), "lain".to_string()][..]), "{:?}", status.error);
+    assert_eq!(status.vars, ["RAHASIA"]);
+
+    let url = e.core.list_providers().unwrap()[0].base_url.replace("/v1/", "/mcp").replace("/v1", "/mcp");
+    let web = e.core.add_mcp("web", "http", &url, &[("x-rahasia".into(), "nilai-header".into())]).unwrap();
+    let broken = e.core.add_mcp("rusak", "stdio", "program-yang-tidak-ada", &[]).unwrap();
+
+    // izin ditanyakan, hasil dari kedua jenis server sampai ke model, server rusak tidak menggagalkan
+    for (prompt, expected) in [("pakai mcp", "halo nilai-env"), ("pakai mcp http", "dari-http")] {
+        let evs = e.turn_with(prompt, |_, _| Some(Decision::Allow), Arc::new(Notify::new())).await;
+        no_error(&evs);
+        assert_eq!(count_perm(&evs), 1);
+        assert!(statuses(&evs).iter().any(|s| s.contains("MCP rusak unavailable")), "{:?}", statuses(&evs));
+        assert_eq!(last_tool_result(&e), (expected.to_string(), false));
+    }
+    assert!(e.bodies.lock().unwrap().last().unwrap().contains("mcp__uji__lain"));
+
+    // plan mode memblokir tanpa bertanya
+    e.core.set_session_permission(&e.s.id, "plan").unwrap();
+    let evs = e.turn("pakai mcp").await;
+    assert_eq!(count_perm(&evs), 0);
+    assert!(last_tool_result(&e).0.contains("plan mode"));
+
+    // dimatikan: tidak lagi ditawarkan
+    e.core.set_mcp_enabled(&local, false).unwrap();
+    no_error(&e.turn("halo").await);
+    let body: Value = serde_json::from_str(e.bodies.lock().unwrap().last().unwrap()).unwrap();
+    let offered = body["tools"].to_string();
+    assert!(!offered.contains("mcp__uji__") && offered.contains("mcp__web__echo"), "{offered}");
+    for id in [local, web, broken] {
+        e.core.remove_mcp(&id).unwrap();
+    }
+    assert!(e.core.list_mcp().unwrap().is_empty());
     e.cleanup();
 }

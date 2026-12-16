@@ -136,7 +136,8 @@ impl Core {
             })
             .collect();
         let commands: u32 = self.conn().query_row(
-            "SELECT COALESCE(SUM((LENGTH(parts)-LENGTH(REPLACE(parts,'\"name\":\"bash\"','')))/13),0)
+            "SELECT COALESCE(SUM((LENGTH(parts)-LENGTH(REPLACE(parts,'\"name\":\"bash\"','')))/13
+                             + (LENGTH(parts)-LENGTH(REPLACE(parts,'\"name\":\"mcp__','')))/13),0)
              FROM messages WHERE session_id=?1 AND seq>=?2 AND role='assistant'",
             params![session_id, seq],
             |r| r.get(0),
