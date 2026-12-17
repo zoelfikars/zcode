@@ -1,0 +1,23 @@
+services:
+  build:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zcode-linux-build
+    container_name: zcode-build
+    working_dir: /app
+    volumes:
+      - .:/app
+      # node_modules host versi Windows; ditimpa supaya tidak bentrok native binding
+      - node-modules:/app/node_modules
+      # cache crate Rust + hasil incremental compile
+      - cargo:/usr/local/cargo
+      - target:/app/src-tauri/target
+    # tanpa TTY/interactive karena jalan sebagai daemon
+    stdin_open: true
+    tty: true
+
+volumes:
+  node-modules:
+  cargo:
+  target:
