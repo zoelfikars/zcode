@@ -63,6 +63,7 @@ class Store {
   private checkingSsh = false;
   toolsEnabled = $state(true);
   maxImages = $state(4);
+  maxSteps = $state(25);
   sidebarOpen = $state(typeof localStorage === 'undefined' ? true : localStorage.getItem(SIDEBAR_KEY) !== 'closed');
   ready = $state(false);
 
@@ -164,6 +165,7 @@ class Store {
     try {
       this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
       this.maxImages = Number((await api.getSetting('max_images')) ?? 4);
+      this.maxSteps = Number((await api.getSetting('max_steps')) ?? 25);
       this.tools = await api.listTools();
       await this.reloadProviders();
       await this.reloadSessions();
@@ -191,6 +193,16 @@ class Store {
     try {
       await api.setSetting('max_images', String(n));
       this.maxImages = n;
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  async setMaxSteps(n: number) {
+    n = Math.max(Math.round(n) || 0, 0);
+    try {
+      await api.setSetting('max_steps', String(n));
+      this.maxSteps = n;
     } catch (e) {
       this.fail(e);
     }

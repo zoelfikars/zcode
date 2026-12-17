@@ -696,6 +696,15 @@ async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
     out
 }
 
+/// Semua proses anak lokal dijalankan di process group sendiri supaya `kill_tree` bisa
+/// mematikan seluruh pohonnya (taskkill /T di Windows, killpg di Unix).
+pub(crate) fn new_group(c: &mut std::process::Command) {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(c, 0);
+}
+
 pub(crate) fn kill_tree(pid: Option<u32>) {
     #[cfg(windows)]
     if let Some(pid) = pid {
@@ -706,8 +715,12 @@ pub(crate) fn kill_tree(pid: Option<u32>) {
             .stderr(std::process::Stdio::null())
             .status();
     }
-    #[cfg(not(windows))]
-    let _ = pid;
+    #[cfg(unix)]
+    if let Some(pid) = pid {
+        // Child ada di process group sendiri (lihat new_group), jadi satu group cukup
+        // untuk captures proses anak (sh -> node/cargo/dll), sama seperti taskkill /T.
+        unsafe { libc::killpg(pid as i32, libc::SIGKILL) };
+    }
 }
 
 /// Jalankan perintah shell di `folder`. Tidak disandbox: karena itu selalu lewat izin.
@@ -744,6 +757,8 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
         None => {
             let mut c = local();
             c.current_dir(folder);
+            #[cfg(unix)]
+            c.process_group(0); // kill_tree mematikan lewat process group
             c
         }
     };
