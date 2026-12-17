@@ -190,14 +190,217 @@ async fn cdp(w: &Webview, method: &'static str, params: Value) -> Result<Value, 
     serde_json::from_str(&out).map_err(|e| e.to_string())
 }
 
-#[cfg(not(windows))]
+/// Linux: tirukan sebagian CDP lewat JS + snapshot WebKitGTK (tidak ada CDP asli).
+#[cfg(target_os = "linux")]
+async fn cdp(w: &Webview, method: &str, params: Value) -> Result<Value, String> {
+    use base64::Engine;
+    match method {
+        "Runtime.evaluate" => {
+            let expression = params["expression"].as_str().unwrap_or("null");
+            Ok(json!({"result": {"value": linux::run_js(w, expression).await?}}))
+        }
+        "Page.captureScreenshot" => {
+            let (png, _w, _h) = linux::screenshot(w).await?;
+            Ok(json!({"data": base64::engine::general_purpose::STANDARD.encode(&png)}))
+        }
+        "Input.dispatchMouseEvent" => {
+            let x = params["x"].as_f64().unwrap_or(0.0);
+            let y = params["y"].as_f64().unwrap_or(0.0);
+            match params["type"].as_str().unwrap_or("") {
+                "mouseWheel" => {
+                    let dy = params["deltaY"].as_f64().unwrap_or(0.0);
+                    linux::scroll(w, dy).await?;
+                }
+                "mousePressed" => linux::click(w, x, y).await?,
+                "mouseMoved" | "mouseReleased" => {}
+                _ => {}
+            }
+            Ok(json!({}))
+        }
+        "Input.insertText" => {
+            let text = params["text"].as_str().unwrap_or("");
+            linux::type_text(w, text, false).await?;
+            Ok(json!({}))
+        }
+        _ => Err(format!("unsupported browser method on Linux: {method}")),
+    }
+}
+
+/// OS lain (bukan Windows/Linux): belum ada jalur browser.
+#[cfg(not(any(windows, target_os = "linux")))]
 async fn cdp(_: &Webview, _: &'static str, _: Value) -> Result<Value, String> {
     Err("browser tools are only available on Windows".into())
 }
 
+/// Jalur Linux: WebKitGTK tidak punya CDP, jadi operasi dilakukan lewat JS + snapshot asli.
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use webkit2gtk::{SnapshotOptions, SnapshotRegion, WebViewExt};
+
+    /// `run_javascript` callback-based; jembatan ke async lewat oneshot.
+    /// Script dijalankan lewat `eval` sebagai string lalu di-`JSON.stringify`, jadi
+    /// objek/array kembali sebagai JSON valid.
+    pub(super) async fn run_js(w: &Webview, script: &str) -> Result<Value, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let lit = serde_json::to_string(script).map_err(|e| e.to_string())?;
+        let wrapped = format!("JSON.stringify((0,eval)({lit}))");
+        w.with_webview(move |pw| {
+            let inner = pw.inner();
+            #[allow(deprecated)]
+            inner.run_javascript(&wrapped, None::<&webkit2gtk::gio::Cancellable>, move |res| {
+                let out = res
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| {
+                        r.js_value()
+                            .ok_or_else(|| "javascript returned no value".to_string())
+                    })
+                    .and_then(|v| to_json(&v));
+                let _ = tx.send(out);
+            });
+        })
+        .map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| "browser did not answer; is the window minimized?".to_string())?
+            .map_err(|_| "browser call failed".to_string())?
+    }
+
+    /// Nilai JSC -> JSON: hasil script sudah berupa string JSON.
+    fn to_json(v: &javascriptcore::Value) -> Result<Value, String> {
+        use javascriptcore::ValueExt;
+        if v.is_null() || v.is_undefined() {
+            return Ok(Value::Null);
+        }
+        let text = v.to_str().to_string();
+        if text.is_empty() || text == "undefined" {
+            return Ok(Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    /// Snapshot area terlihat -> PNG mentah (cairo Surface -> PNG).
+    pub(super) async fn screenshot(w: &Webview) -> Result<(Vec<u8>, i32, i32), String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        w.with_webview(move |pw| {
+            let inner = pw.inner();
+            inner.snapshot(
+                SnapshotRegion::Visible,
+                SnapshotOptions::NONE,
+                None::<&webkit2gtk::gio::Cancellable>,
+                move |res| {
+                    let out = res
+                        .map_err(|e| e.to_string())
+                        .and_then(|surface| {
+                            let (w, h) = {
+                                let img = surface
+                                    .map_to_image(None)
+                                    .map_err(|e| e.to_string())?;
+                                (img.width(), img.height())
+                            };
+                            let mut buf = Vec::new();
+                            surface
+                                .write_to_png(&mut buf)
+                                .map_err(|e| e.to_string())?;
+                            Ok((buf, w, h))
+                        });
+                    let _ = tx.send(out);
+                },
+            );
+        })
+        .map_err(|e| e.to_string())?;
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .map_err(|_| "browser did not answer; is the window minimized?".to_string())?
+            .map_err(|_| "browser call failed".to_string())?
+    }
+
+    /// Klik tanpa event OS: cari elemen di titik, lalu kirim MouseEvent sintetis.
+    pub(super) async fn click(w: &Webview, x: f64, y: f64) -> Result<(), String> {
+        let script = format!(
+            r#"(() => {{
+              const el = document.elementFromPoint({x}, {y});
+              if (!el) return {{ error: 'no element at point' }};
+              for (const type of ['mouseover','mouseenter','mousemove','mousedown','mouseup','click']) {{
+                el.dispatchEvent(new MouseEvent(type, {{bubbles:true, cancelable:true, view:window, clientX:{x}, clientY:{y}, button:0}}));
+              }}
+              return {{ ok: true }};
+            }})()"#
+        );
+        let out = run_js(w, &script).await?;
+        match out["error"].as_str() {
+            Some(e) => Err(e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Ketik tanpa event OS: fokuskan input yang aktif (atau input pertama yang terlihat),
+    /// sisipkan teks, lalu submit bila diminta.
+    pub(super) async fn type_text(w: &Webview, text: &str, submit: bool) -> Result<(), String> {
+        let payload = serde_json::to_string(text).map_err(|e| e.to_string())?;
+        let script = format!(
+            r#"(() => {{
+              const text = {payload};
+              let el = document.activeElement;
+              const editable = (e) => e && (e.tagName === 'INPUT' || e.tagName === 'TEXTAREA' || e.isContentEditable);
+              if (!editable(el)) {{
+                // Event sintetis tidak memberi fokus OS; ambil input pertama yang terlihat.
+                el = Array.from(document.querySelectorAll('input, textarea, [contenteditable]')).find(e => {{
+                  const r = e.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0 && r.top < innerHeight && r.bottom > 0;
+                }}) || null;
+              }}
+              if (!el) return {{ error: 'no focused element' }};
+              el.focus();
+              if (typeof el.setRangeText === 'function') {{
+                const s = el.selectionStart ?? el.value.length, e = el.selectionEnd ?? s;
+                el.setRangeText(text, s, e, 'end');
+              }} else if (el.isContentEditable) {{
+                el.textContent += text;
+              }} else {{
+                el.value += text;
+              }}
+              el.dispatchEvent(new InputEvent('input', {{bubbles:true, composed:true, inputType:'insertText', data:text}}));
+              el.dispatchEvent(new Event('change', {{bubbles:true}}));
+              if ({submit}) {{
+                const form = el.form || el.closest('form');
+                if (form) {{ form.requestSubmit(); }}
+                else {{ el.dispatchEvent(new KeyboardEvent('keydown', {{bubbles:true, key:'Enter', code:'Enter', keyCode:13, which:13}})); }}
+              }}
+              return {{ ok: true }};
+            }})()"#
+        );
+        let out = run_js(w, &script).await?;
+        match out["error"].as_str() {
+            Some(e) => Err(e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Scroll window; kontainer yang di-hover tidak bisa di-scroll (tidak ada event wheel).
+    pub(super) async fn scroll(w: &Webview, pixels: f64) -> Result<(), String> {
+        let script = format!("(() => {{ window.scrollBy(0, {pixels}); return {{ ok: true }}; }})()");
+        run_js(w, &script).await?;
+        Ok(())
+    }
+
+    /// Ukuran viewport & URL untuk teks keterangan screenshot.
+    pub(super) async fn metrics(w: &Webview) -> Result<(f64, f64, String), String> {
+        let v = run_js(w, "[scrollX, scrollY, innerWidth, innerHeight, devicePixelRatio, location.href]").await?;
+        let n = |i: usize| v.get(i).and_then(|x| x.as_f64()).unwrap_or(1.0);
+        Ok((n(2), n(3), v.get(5).and_then(|x| x.as_str()).unwrap_or("").to_string()))
+    }
+}
+
+#[cfg(windows)]
 async fn eval(w: &Webview, expression: &str) -> Result<Value, String> {
     let r = cdp(w, "Runtime.evaluate", json!({"expression": expression, "returnByValue": true})).await?;
     Ok(r["result"]["value"].clone())
+}
+
+#[cfg(target_os = "linux")]
+async fn eval(w: &Webview, expression: &str) -> Result<Value, String> {
+    linux::run_js(w, expression).await
 }
 
 async fn loaded(w: &Webview) {
@@ -210,6 +413,7 @@ async fn loaded(w: &Webview) {
     tokio::time::sleep(Duration::from_millis(400)).await;
 }
 
+#[cfg(windows)]
 async fn act(w: &Webview, name: &str, args: &Value) -> Output {
     let num = |k: &str| args[k].as_f64().ok_or_else(|| format!("{k} must be a number"));
     let mouse = |kind: &str, x: f64, y: f64| json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
@@ -248,6 +452,42 @@ async fn act(w: &Webview, name: &str, args: &Value) -> Output {
             let pixels = num("pixels")?;
             let wheel = json!({"type": "mouseWheel", "x": 10, "y": 10, "deltaX": 0, "deltaY": pixels});
             cdp(w, "Input.dispatchMouseEvent", wheel).await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok((format!("Scrolled {pixels} px."), None))
+        }
+        _ => Err(format!("unknown browser tool: {name}")),
+    }
+}
+
+/// Linux: tanpa CDP asli, jadi klik/ketik/scroll disintesis lewat JS.
+#[cfg(target_os = "linux")]
+async fn act(w: &Webview, name: &str, args: &Value) -> Output {
+    let num = |k: &str| args[k].as_f64().ok_or_else(|| format!("{k} must be a number"));
+    match name {
+        "browser_screenshot" => {
+            let (width, height, url) = linux::metrics(w).await?;
+            let shot = cdp(w, "Page.captureScreenshot", json!({})).await?;
+            let data = shot["data"].as_str().ok_or("screenshot failed")?.to_string();
+            let text = format!("Screenshot of {url} ({width}x{height}), shown below.");
+            Ok((text, Some(Part::Image { name: "screenshot.png".into(), media_type: "image/png".into(), data })))
+        }
+        "browser_click" => {
+            let (x, y) = (num("x")?, num("y")?);
+            linux::click(w, x, y).await?;
+            loaded(w).await;
+            Ok((format!("Clicked at {x},{y}."), None))
+        }
+        "browser_type" => {
+            let text = args["text"].as_str().ok_or("text must be a string")?;
+            linux::type_text(w, text, args["submit"] == true).await?;
+            if args["submit"] == true {
+                loaded(w).await;
+            }
+            Ok(("Typed.".into(), None))
+        }
+        "browser_scroll" => {
+            let pixels = num("pixels")?;
+            linux::scroll(w, pixels).await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
             Ok((format!("Scrolled {pixels} px."), None))
         }

@@ -411,7 +411,8 @@ details.tool.wait .ti { color: var(--warn); }
 .think summary::after { content: "›"; }
 .think[open] summary::after { content: "⌄"; }
 .think summary:hover { color: var(--text); }
-.thought { margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--line2); white-space: pre-wrap; max-height: 320px; overflow: auto; }
+.thought { margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--line2); white-space: pre-wrap; max-height: 320px; overflow: auto; contain: content; }
+.thought p { margin: 0; content-visibility: auto; contain-intrinsic-size: auto 1.5em; }
 
 .regen { display: flex; margin: 2px 0 8px; }
 .regen button { background: none; border: 1px solid transparent; color: var(--muted); font-size: 12px; padding: 3px 8px; display: inline-flex; gap: 6px; align-items: center; }

@@ -5820,7 +5820,11 @@ dependencies = [
 name = "zcode"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
+ "cairo-rs",
  "futures-util",
+ "gdk-pixbuf",
+ "javascriptcore-rs",
  "serde",
  "serde_json",
  "tauri",
@@ -5828,6 +5832,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
  "tokio",
+ "webkit2gtk",
  "webview2-com",
  "windows-core",
  "zcode-core",
