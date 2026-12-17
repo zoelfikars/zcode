@@ -21,7 +21,6 @@ use std::path::{Path, PathBuf};
 use tokio::sync::{oneshot, Notify};
 
 /// Batas putaran model↔tool dalam satu giliran, supaya loop tidak liar.
-const MAX_STEPS: usize = 25;
 /// Kompaksi otomatis dijalankan sebelum giliran baru kalau context sudah segini penuh.
 const MAX_TURN_COMPACTIONS: u32 = 3;
 pub const AUTO_COMPACT_RATIO: f64 = 0.85;
@@ -396,7 +395,8 @@ impl Core {
         let mut compactions = 0;
         let mut overflow_retried = false;
         let mut last_results: Vec<Part> = Vec::new();
-        for step in 0..MAX_STEPS {
+        let max_steps = self.max_steps();
+        for step in 0..max_steps {
             // Di tengah loop tool context juga bisa penuh: rangkum dulu, lalu lanjutkan tugasnya.
             if step > 0 && compactions < MAX_TURN_COMPACTIONS && self.used_tokens(session_id, &last_results)? >= limit {
                 compactions += 1;
@@ -596,8 +596,8 @@ to do and ask how to proceed."
             if stopped {
                 return Ok(());
             }
-            if step + 1 == MAX_STEPS {
-                return Err(Error::msg(format!("berhenti: mencapai batas {MAX_STEPS} langkah tool dalam satu giliran")));
+            if step + 1 == max_steps {
+                return Err(Error::msg(format!("berhenti: mencapai batas {max_steps} langkah tool dalam satu giliran")));
             }
         }
         Ok(())

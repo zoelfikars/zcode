@@ -239,6 +239,14 @@ impl Core {
         self.get_setting("max_images").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(4)
     }
 
+    /// Langkah tool terbanyak dalam satu giliran; 0 = tanpa batas.
+    pub fn max_steps(&self) -> usize {
+        match self.get_setting("max_steps").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(25) {
+            0 => usize::MAX,
+            n => n,
+        }
+    }
+
     // ---------- sessions ----------
 
     /// `kind`: "project" (punya folder, boleh pakai tools) atau "chat" (obrolan biasa tanpa folder).

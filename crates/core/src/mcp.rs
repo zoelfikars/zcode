@@ -313,6 +313,8 @@ fn spawn_stdio(command: &str, env: Vec<(String, String)>, closed: Arc<AtomicBool
     cmd.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(unix)]
+    cmd.process_group(0); // kill_tree mematikan lewat process group
     let mut child = cmd.spawn().map_err(|e| Error::msg(format!("cannot start `{program}`: {e}")))?;
     let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take().expect("piped stdin")));
     let stdout = child.stdout.take().expect("piped stdout");

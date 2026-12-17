@@ -14,7 +14,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 use tokio::sync::Notify;
 
-const MAX_STEPS: usize = 25;
 const WRAP_UP: &str = "\n\n[Budget almost exhausted: stop using tools and report what you found now.]";
 
 pub(crate) fn definition() -> ToolDef {
@@ -73,7 +72,8 @@ citing file paths and line numbers. Your reply is all the caller sees.\n{}",
         }
         let mut history = vec![ChatMessage::text("user", prompt)];
 
-        for step in 0..MAX_STEPS {
+        let max_steps = self.max_steps();
+        for step in 0..max_steps {
             emit(TurnEvent::Status { text: format!("Subagent: {label} (step {})…", step + 1) });
             let request = Request {
                 kind: job.kind,
@@ -126,7 +126,7 @@ citing file paths and line numbers. Your reply is all the caller sees.\n{}",
                 } else {
                     (format!("Error: {} is not available to a subagent", call.name), true)
                 };
-                if i + 1 == calls.len() && (nearly_full || step + 2 >= MAX_STEPS) {
+                if i + 1 == calls.len() && (nearly_full || step + 2 >= max_steps) {
                     content.push_str(WRAP_UP);
                 }
                 if !is_error {

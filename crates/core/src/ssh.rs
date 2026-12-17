@@ -202,8 +202,7 @@ impl Remote {
             c.args(["-c", script]);
             c
         };
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+        crate::tools::new_group(&mut c);
         c
     }
 

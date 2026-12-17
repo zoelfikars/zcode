@@ -81,8 +81,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut c = Command::new("git");
     c.args(FLAGS).args(args).current_dir(dir).envs(ENV);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    crate::tools::new_group(&mut c);
     let failed = |e: std::io::Error| Error::msg(format!("git tidak bisa dijalankan: {e}"));
     let child = c.spawn().map_err(failed)?;
     let pid = child.id();

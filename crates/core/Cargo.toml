@@ -9,7 +9,6 @@ trash = "5"
 futures-util = "0.3.34"
 globset = "0.4.22"
 ignore = "0.4.35"
-keyring = { version = "3", features = ["windows-native"] }
 portable-pty = "0.9.0"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
@@ -20,6 +19,15 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 html2text = "0.17.4"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread", "sync"] }

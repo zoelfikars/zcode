@@ -75,6 +75,13 @@
         onchange={async (e) => { const el = e.currentTarget; await store.setMaxImages(el.valueAsNumber); el.value = String(store.maxImages); }} />
     </div>
 
+    <div class="tset">
+      <b>Tool steps per turn</b>
+      <small class="muted">The turn stops after this many tool steps (subagents too). 0 means no limit; use Stop to end a runaway task.</small>
+      <input class="num" type="number" min="0" value={store.maxSteps}
+        onchange={async (e) => { const el = e.currentTarget; await store.setMaxSteps(el.valueAsNumber); el.value = String(store.maxSteps); }} />
+    </div>
+
     <details class="tdet">
       <summary><Icon name="right" size={13} /> Available tools <span class="muted">({store.tools.length})</span></summary>
     <div class="tlist" aria-label="Available tools">
