@@ -10,7 +10,9 @@
   let changes = $state.raw<Change[] | null>(null);
   let info = $state.raw<GitInfo | null>(null);
   let error = $state('');
-  let open = $state<{ change: Change; staged: boolean; text: string } | null>(null);
+  let selected = $state<{ change: Change; staged: boolean; text: string } | null>(null);
+  let diffLoading = $state(false);
+  let diffRequest = 0;
   let message = $state('');
   let amend = $state(false);
   let busy = $state('');
@@ -32,12 +34,41 @@
     }
   }
 
+  function firstChange(list: Change[]) {
+    const c = list.find((x) => x.staged);
+    if (c) return { change: c, staged: true };
+    const first = list.find((x) => x.unstaged);
+    return first ? { change: first, staged: false } : null;
+  }
+
+  async function select(change: Change, isStaged: boolean) {
+    const request = ++diffRequest;
+    selected = { change, staged: isStaged, text: '' };
+    diffLoading = true;
+    const text = await diffOf(change, isStaged);
+    if (request !== diffRequest) return;
+    selected = { change, staged: isStaged, text };
+    diffLoading = false;
+  }
+
   async function refresh() {
     try {
-      [changes, info] = await Promise.all([api.gitStatus(folder), api.gitInfo(folder)]);
-      if (open) {
-        const still = changes.find((c) => c.path === open?.change.path && (open.staged ? c.staged : c.unstaged));
-        open = still ? { change: still, staged: open.staged, text: await diffOf(still, open.staged) } : null;
+      const [nextChanges, nextInfo] = await Promise.all([api.gitStatus(folder), api.gitInfo(folder)]);
+      changes = nextChanges;
+      info = nextInfo;
+      error = '';
+      const current = selected;
+      let target = firstChange(nextChanges);
+      if (current) {
+        const still = nextChanges.find((c) => c.path === current.change.path && (current.staged ? c.staged : c.unstaged));
+        if (still) target = { change: still, staged: current.staged };
+      }
+      if (target) {
+        await select(target.change, target.staged);
+      } else {
+        diffRequest++;
+        selected = null;
+        diffLoading = false;
       }
     } catch (e) {
       error = errText(e);
@@ -98,15 +129,10 @@
 
 <svelte:window onfocus={refresh} />
 
-{#if open}
-  <div class="phead">
-    <button class="icon-btn" title="Back to changes" onclick={() => (open = null)}><Icon name="back" size={14} /></button>
-    <span class="trunc ppath" title={open.change.path}>{open.change.path}{open.staged ? ' (staged)' : ''}</span>
-    <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
-  </div>
-  <DiffText text={open.text || 'No textual changes.'} />
-{:else}
-  <div class="phead gitbar">
+<div class="changes-ide">
+  <div class="changes-side">
+    <div class="phead gitbar">
+      <div class="branchbox">
     {#if info}
       {#if newBranch === null}
         <select value={info.branch} disabled={!!busy} aria-label="Branch" onchange={(e) => {
@@ -127,13 +153,15 @@
           }} />
       {/if}
     {/if}
-    <span class="sp"></span>
+      </div>
+      <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
+    </div>
+    <div class="git-actions">
     <button class="small" disabled={!!busy} title="Fetch" onclick={() => op('Fetching…', { type: 'fetch' })}>Fetch</button>
     <button class="small" disabled={!!busy || !info?.upstream} title="Pull" onclick={() => op('Pulling…', { type: 'pull' })}>Pull{info?.behind ? ` ↓${info.behind}` : ''}</button>
     <button class="small" disabled={!!busy} title={info?.upstream ? 'Push' : 'Publish this branch to origin'} onclick={() => op('Pushing…', { type: 'push' })}>{info?.upstream === false ? 'Publish' : 'Push'}{info?.ahead ? ` ↑${info.ahead}` : ''}</button>
-    <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
-  </div>
-  <div class="commitbox">
+    </div>
+    <div class="commitbox">
     <textarea bind:value={message} rows="3" placeholder="Message (Ctrl+Enter to commit)" spellcheck="false" aria-label="Commit message"
       onkeydown={(e) => e.key === 'Enter' && e.ctrlKey && commit()}></textarea>
     <div class="crow">
@@ -151,7 +179,7 @@
     {#if busy}<small class="muted">{busy}</small>{/if}
     {#if error}<small class="ssherr">{error}</small>{/if}
   </div>
-  <div class="tree">
+    <div class="tree">
     {#if !changes}<p class="muted pad">Loading…</p>{:else if !changes.length}<p class="muted pad">Working tree clean.</p>{/if}
     {#each groups as g}
       {#if g.items.length}
@@ -167,9 +195,9 @@
         </div>
         {#each g.items as c (c.path)}
           {@const letter = g.staged ? c.status : c.work}
-          <div class="trow2">
+          <div class="trow2" class:sel={selected?.change.path === c.path && selected.staged === g.staged}>
             <button class="tnode" title={c.oldPath ? `${c.oldPath} → ${c.path}` : c.path}
-              onclick={async () => (open = { change: c, staged: g.staged, text: await diffOf(c, g.staged) })}>
+              onclick={() => select(c, g.staged)}>
               <span class="st st-{letter === '?' ? 'new' : letter}">{letter === '?' ? 'U' : letter === 'U' ? '!' : letter}</span>
               <span class="fname">{c.path.slice(c.path.lastIndexOf('/') + 1)}</span>
               <span class="fdir trunc">{c.path.includes('/') ? c.path.slice(0, c.path.lastIndexOf('/')) : ''}</span>
@@ -186,5 +214,27 @@
         {/each}
       {/if}
     {/each}
+    </div>
   </div>
-{/if}
+  <div class="changes-main">
+    {#if selected}
+      {@const letter = selected.staged ? selected.change.status : selected.change.work}
+      <div class="phead">
+        <span class="st st-{letter === '?' ? 'new' : letter}">{letter === '?' ? 'U' : letter === 'U' ? '!' : letter}</span>
+        <span class="trunc ppath" title={selected.change.path}>{selected.change.path}</span>
+        {#if selected.staged}<span class="staged">Staged</span>{/if}
+        <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
+      </div>
+      {#if diffLoading}
+        <div class="edempty muted"><span class="spin"></span><p>Loading diff…</p></div>
+      {:else}
+        <DiffText text={selected.text || 'No textual changes.'} />
+      {/if}
+    {:else}
+      <div class="edempty muted">
+        <Icon name="diff" size={34} />
+        <p>Select a changed file</p>
+      </div>
+    {/if}
+  </div>
+</div>
