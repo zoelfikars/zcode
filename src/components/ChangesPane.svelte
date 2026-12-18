@@ -4,6 +4,7 @@
   import type { Change, GitInfo, GitOp } from '../lib/types';
   import DiffText from './DiffText.svelte';
   import Icon from './Icon.svelte';
+  import SshUnlockDialog from './SshUnlockDialog.svelte';
 
   let { folder }: { folder: string } = $props();
 
@@ -18,6 +19,7 @@
   let busy = $state('');
   let confirming = $state('');
   let newBranch = $state<string | null>(null);
+  let sshDialog = $state<{ message: string } | null>(null);
 
   const staged = $derived(changes?.filter((c) => c.staged) ?? []);
   const unstaged = $derived(changes?.filter((c) => c.unstaged) ?? []);
@@ -92,6 +94,38 @@
   const op = (label: string, value: GitOp) => run(label, () => api.gitOp(folder, value));
   const paths = (items: Change[]) => items.flatMap((c) => (c.oldPath ? [c.oldPath, c.path] : [c.path]));
 
+  async function push() {
+    if (busy) return;
+    busy = 'Pushing…';
+    error = '';
+    try {
+      await api.gitOp(folder, { type: 'push' });
+    } catch (e) {
+      const message = errText(e);
+      if (message.startsWith('SSH_AUTH_REQUIRED:')) {
+        sshDialog = { message: message.slice('SSH_AUTH_REQUIRED:'.length) };
+      } else {
+        error = message;
+      }
+    }
+    await refresh();
+    busy = '';
+  }
+
+  async function unlockAndPush(keyPath: string, passphrase: string, remember: boolean) {
+    await api.gitPushWithUnlock(folder, keyPath, passphrase, remember);
+    sshDialog = null;
+    error = '';
+    await refresh();
+  }
+
+  async function retryPush() {
+    await api.gitOp(folder, { type: 'push' });
+    sshDialog = null;
+    error = '';
+    await refresh();
+  }
+
   function discard(key: string, items: Change[]) {
     if (confirming !== key) {
       confirming = key;
@@ -159,7 +193,7 @@
     <div class="git-actions">
     <button class="small" disabled={!!busy} title="Fetch" onclick={() => op('Fetching…', { type: 'fetch' })}>Fetch</button>
     <button class="small" disabled={!!busy || !info?.upstream} title="Pull" onclick={() => op('Pulling…', { type: 'pull' })}>Pull{info?.behind ? ` ↓${info.behind}` : ''}</button>
-    <button class="small" disabled={!!busy} title={info?.upstream ? 'Push' : 'Publish this branch to origin'} onclick={() => op('Pushing…', { type: 'push' })}>{info?.upstream === false ? 'Publish' : 'Push'}{info?.ahead ? ` ↑${info.ahead}` : ''}</button>
+    <button class="small" disabled={!!busy} title={info?.upstream ? 'Push' : 'Publish this branch to origin'} onclick={push}>{info?.upstream === false ? 'Publish' : 'Push'}{info?.ahead ? ` ↑${info.ahead}` : ''}</button>
     </div>
     <div class="commitbox">
     <textarea bind:value={message} rows="3" placeholder="Message (Ctrl+Enter to commit)" spellcheck="false" aria-label="Commit message"
@@ -238,3 +272,13 @@
     {/if}
   </div>
 </div>
+
+{#if sshDialog}
+  <SshUnlockDialog
+    {folder}
+    message={sshDialog.message}
+    onclose={() => (sshDialog = null)}
+    onunlock={unlockAndPush}
+    onretry={retryPush}
+  />
+{/if}

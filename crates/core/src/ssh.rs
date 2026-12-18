@@ -14,10 +14,24 @@ const ASKPASS: &str = "ZCODE_ASKPASS";
 /// Dipanggil paling awal oleh aplikasi: kalau dijalankan ssh sebagai askpass, cetak password dan selesai.
 /// Mengembalikan kode keluar; `None` = bukan dipanggil ssh.
 pub fn askpass() -> Option<i32> {
+    let question = std::env::args().nth(1).unwrap_or_default();
+    let asked = question.to_lowercase();
+    if asked.contains("passphrase") {
+        let passphrase = std::env::var("ZCODE_KEY_PASSPHRASE").ok()?;
+        let expected = std::env::var("ZCODE_KEY_PATH").ok()?;
+        let name = std::path::Path::new(&expected)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if passphrase.is_empty() || name.is_empty() || (!question.contains(&expected) && !question.contains(&name)) {
+            return Some(1);
+        }
+        println!("{passphrase}");
+        return Some(0);
+    }
     let password = std::env::var(ASKPASS).ok()?;
-    // hanya pertanyaan password; konfirmasi host atau passphrase key tidak dijawab
-    let asked = std::env::args().nth(1).is_some_and(|q| q.to_lowercase().contains("password"));
-    Some(if asked {
+    // hanya pertanyaan password; konfirmasi host tidak dijawab
+    Some(if asked.contains("password") {
         println!("{password}");
         0
     } else {

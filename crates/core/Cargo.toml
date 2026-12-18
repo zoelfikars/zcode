@@ -34,4 +34,4 @@ libc = "0.2"
 keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["net", "io-util", "macros", "rt-multi-thread", "sync", "test-util"] }

@@ -153,6 +153,8 @@ const handlers: Record<string, (a: Any) => Any> = {
   create_path: () => null,
   git_info: () => ({ branch: 'main', branches: ['main', 'dev'], upstream: true, ahead: 2, behind: 0, stashes: 1 }),
   git_op: (a) => { (window as Any).gitOps = [...((window as Any).gitOps ?? []), a.op]; return null; },
+  git_ssh_status: () => ({ remote: 'git@github.com:zoelfikars/zcode.git', host: 'github.com', keys: [], isSsh: true, onRemote: false }),
+  git_push_with_unlock: () => null,
   git_commit_message: () => 'feat: contoh pesan commit',
   term_open: (a) => { termCh[a.id] = a.onEvent; setTimeout(() => emit(a.onEvent, { type: 'output', data: '\x1b[32m(mock shell)\x1b[0m PS> ' }), 50); },
   term_write: (a) => emit(termCh[a.id], { type: 'output', data: a.data === '\r' ? '\r\nPS> ' : a.data }),

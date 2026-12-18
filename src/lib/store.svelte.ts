@@ -478,6 +478,10 @@ class Store {
 
   // ---- chat ----
   private handle(id: string, e: TurnEvent) {
+    // Event besar (>8 KB, mis. pesan dengan penalaran panjang) dikirim Tauri lewat fetch dan bisa tiba SETELAH perintah
+    // selesai. Giliran itu sudah dibersihkan dan dimuat ulang dari database, jadi event telat diabaikan; kalau
+    // diproses, `running[id]` hidup lagi dan sesi tampak "Working" selamanya.
+    if (!(id in this.running)) return;
     switch (e.type) {
       case 'saved':
         if (this.activeId === id) this.messages.push(e.message);

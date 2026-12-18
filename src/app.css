@@ -254,6 +254,22 @@ details.tool.wait .ti { color: var(--warn); }
 .dialog.alert .aicon { width: 44px; height: 44px; margin: 4px auto 10px; display: grid; place-items: center; border-radius: 50%; background: var(--panel2); color: var(--accent); }
 .dialog.alert p { line-height: 1.5; margin: 6px 0 16px; }
 .arow { display: flex; gap: 8px; justify-content: center; }
+.dialog.sshunlock { width: min(520px, 92vw); }
+.dialog.sshunlock header { align-items: center; }
+.dialog.sshunlock h2 { font-size: 16px; margin: 0; }
+.ssh-message { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 4px; margin: 16px 0 12px; }
+.ssh-message .aicon { width: 42px; height: 42px; display: grid; place-items: center; border-radius: 50%; background: var(--panel2); color: var(--warn); }
+.ssh-message p { margin: 4px 0; }
+.ssh-message code { max-width: 100%; padding: 3px 8px; border-radius: 6px; background: var(--panel2); }
+.dialog.sshunlock form { display: flex; flex-direction: column; gap: 10px; text-align: left; }
+.dialog.sshunlock label { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
+.dialog.sshunlock label input:not([type=checkbox]) { width: 100%; }
+.dialog.sshunlock .sshremember { display: flex; flex-direction: row; align-items: center; }
+.ssh-keyrow { display: flex; gap: 6px; }
+.ssh-keyrow input { flex: 1; min-width: 0; }
+.ssh-keyrow button { flex: none; }
+.dialog.sshunlock .arow { margin-top: 4px; }
+.ssh-original { margin: 10px 0 0; overflow-wrap: anywhere; }
 
 .mopt.cmd { gap: 14px; }
 .mopt.cmd .mname { min-width: 90px; font-weight: 600; }

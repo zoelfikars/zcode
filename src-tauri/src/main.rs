@@ -258,19 +258,18 @@ async fn send_message(
     on_event: Channel<TurnEvent>,
 ) -> Res<()> {
     let cancel = begin(&s, &session_id)?;
-    let core = s.core.clone();
-    let res = core.run_turn_with(&session_id, &text, &attachments, &pasted, &cancel, |ev| { let _ = on_event.send(ev); }).await;
-    end(&s, &session_id);
-    res
+    let (core, ch, id) = (s.core.clone(), on_event.clone(), session_id.clone());
+    guarded(&s, &session_id, &on_event, async move {
+        core.run_turn_with(&id, &text, &attachments, &pasted, &cancel, move |ev| sink(&ch, ev)).await
+    })
+    .await
 }
 
 #[tauri::command]
 async fn compact_session(s: State<'_, AppState>, session_id: String, on_event: Channel<TurnEvent>) -> Res<()> {
     let cancel = begin(&s, &session_id)?;
-    let core = s.core.clone();
-    let res = core.compact_session(&session_id, &cancel, |ev| { let _ = on_event.send(ev); }).await;
-    end(&s, &session_id);
-    res
+    let (core, ch, id) = (s.core.clone(), on_event.clone(), session_id.clone());
+    guarded(&s, &session_id, &on_event, async move { core.compact_session(&id, &cancel, move |ev| sink(&ch, ev)).await }).await
 }
 
 #[tauri::command]
@@ -306,6 +305,50 @@ fn stop_generation(s: State<'_, AppState>, session_id: String) {
     if let Some(n) = s.running.lock().expect("running mutex").get(&session_id) {
         n.notify_waiters(); // semua tool yang sedang menunggu (berjalan bersamaan)
         n.notify_one(); // dan yang belum sempat menunggu
+    }
+}
+
+static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Catatan di `zcode.log` (folder data aplikasi): aplikasi dibuka dari launcher, jadi stderr tidak terlihat.
+fn log(msg: impl std::fmt::Display) {
+    use std::io::Write;
+    let Some(path) = LOG.get() else { return };
+    // file yang membengkak dibuang saja; yang dicari hanya kejadian terbaru
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(path);
+    }
+    let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{at} {msg}");
+    }
+}
+
+/// Kirim event ke UI; error giliran ikut dicatat di log.
+fn sink(ch: &Channel<TurnEvent>, ev: TurnEvent) {
+    if let TurnEvent::Error { message } = &ev {
+        log(format!("turn error: {message}"));
+    }
+    let _ = ch.send(ev);
+}
+
+/// Jalankan satu giliran di task sendiri: kalau task itu panic, UI mendapat pesan error (bukan menggantung
+/// selamanya) dan sesi dilepas dari status sibuk.
+async fn guarded(
+    s: &AppState,
+    session_id: &str,
+    on_event: &Channel<TurnEvent>,
+    turn: impl std::future::Future<Output = Res<()>> + Send + 'static,
+) -> Res<()> {
+    let res = tauri::async_runtime::spawn(turn).await;
+    end(s, session_id);
+    match res {
+        Ok(r) => r,
+        Err(e) => {
+            log(format!("turn task failed: {e}"));
+            let _ = on_event.send(TurnEvent::Error { message: format!("Internal error, the turn stopped: {e}. Details are in zcode.log in the app data folder.") });
+            Ok(())
+        }
     }
 }
 
@@ -421,6 +464,22 @@ async fn git_op(folder: String, op: gitview::Op) -> Res<()> {
 }
 
 #[tauri::command]
+async fn git_ssh_status(folder: String) -> Res<gitview::SshStatus> {
+    blocking(move || gitview::ssh_status(folder.as_ref())).await
+}
+
+#[tauri::command]
+async fn git_push_with_unlock(folder: String, key_path: String, passphrase: String, remember: bool) -> Res<()> {
+    blocking(move || {
+        gitview::push_with_unlock(
+            folder.as_ref(),
+            gitview::Unlock { key_path, passphrase, remember },
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 async fn git_commit_message(s: State<'_, AppState>, id: String) -> Res<String> {
     s.core.clone().commit_message(&id).await
 }
@@ -479,6 +538,8 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
+            let _ = LOG.set(dir.join("zcode.log"));
+            std::panic::set_hook(Box::new(|info| log(format!("panic: {info}\n{}", std::backtrace::Backtrace::force_capture()))));
             let core = Core::open(&dir.join("zcode.db")).map_err(|e| e.to_string())?;
             core.set_browser(Arc::new(browser::Agent(app.handle().clone())));
             app.manage(browser::State::default());
@@ -544,6 +605,8 @@ fn main() {
             create_path,
             git_info,
             git_op,
+            git_ssh_status,
+            git_push_with_unlock,
             git_commit_message,
             term_open,
             term_write,
