@@ -15,7 +15,7 @@
 </script>
 
 {#snippet card(call: Call, grouped: boolean)}
-  <ToolCard {call} result={results[call.id]} pending={store.busy} awaiting={store.pending?.toolCallId === call.id} {grouped} />
+  <ToolCard {call} result={results[call.id]} pending={store.busy} awaiting={store.pending?.toolCallId === call.id} live={store.live[call.id]} {grouped} />
 {/snippet}
 
 {#if calls.length === 1 && entries.length === 1}

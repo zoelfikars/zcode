@@ -3,6 +3,10 @@ name = "zcode-core"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Tes: simpan API key di memori, tanpa keyring (container CI tidak punya Secret Service).
+memory-secrets = []
+
 [dependencies]
 base64 = "0.23"
 trash = "5"

@@ -1,23 +1,38 @@
+# docker compose up -d, lalu:
+#   docker compose exec appimage pnpm tauri build --bundles appimage  -> target/release/bundle/appimage/*.AppImage (portabel, glibc lama)
+#   docker compose exec arch makepkg -f --noconfirm --nodeps          -> target/arch/*.pkg.tar.zst (pacman -U / yay -U)
 services:
-  build:
+  appimage:
     build:
       context: .
       dockerfile: Dockerfile
     image: zcode-linux-build
-    container_name: zcode-build
     working_dir: /app
+    command: sleep infinity
     volumes:
       - .:/app
-      # node_modules host versi Windows; ditimpa supaya tidak bentrok native binding
+      # node_modules host bisa beda platform; ditimpa supaya tidak bentrok native binding
       - node-modules:/app/node_modules
-      # cache crate Rust + hasil incremental compile
+      # cache crate Rust
       - cargo:/usr/local/cargo
-      - target:/app/src-tauri/target
-    # tanpa TTY/interactive karena jalan sebagai daemon
-    stdin_open: true
-    tty: true
+
+  arch:
+    build:
+      context: .
+      dockerfile: Dockerfile.arch
+    image: zcode-arch-build
+    command: sleep infinity
+    volumes:
+      - .:/app
+      - node-modules-arch:/app/node_modules
+      - cargo-arch:/home/builder/.cargo
+      - pnpm-arch:/home/builder/.local/share/pnpm
+      - target-arch:/target-arch
 
 volumes:
   node-modules:
   cargo:
-  target:
+  node-modules-arch:
+  cargo-arch:
+  pnpm-arch:
+  target-arch:

@@ -1,0 +1,16 @@
+# Build paket pacman zcode di Arch bersih (library Arch asli, bukan Debian).
+FROM archlinux:base-devel
+
+RUN pacman -Syu --noconfirm --needed \
+    webkit2gtk-4.1 gtk3 libayatana-appindicator librsvg openssl \
+    rust nodejs pnpm git \
+  && pacman -Scc --noconfirm
+
+# makepkg menolak root; uid 1000 supaya file hasil di folder host milik user, bukan root
+RUN useradd -m -u 1000 builder \
+  && install -d -o builder -g builder /app /app/node_modules /target-arch /home/builder/.cargo /home/builder/.local /home/builder/.local/share /home/builder/.local/share/pnpm
+USER builder
+WORKDIR /app/packaging/arch
+
+ENV CARGO_TARGET_DIR=/target-arch PKGDEST=/app/target/arch
+CMD ["makepkg", "-f", "--noconfirm", "--nodeps"]

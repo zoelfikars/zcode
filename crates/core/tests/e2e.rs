@@ -86,12 +86,26 @@ fn reply(body: &str) -> String {
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"q1","function":{"name":"ask_user","arguments":"{\"questions\":[{\"question\":\"A atau B?\",\"options\":[\"A\",\"B\"]}]}"}}]}}]}"#,
         ]);
     }
+    if text.contains("dua paralel") {
+        return sse(&[
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"p1","function":{"name":"bash","arguments":"{\"command\":\"sleep 1\"}"}},{"index":1,"id":"p2","function":{"name":"bash","arguments":"{\"command\":\"sleep 1\"}"}}]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
+        ]);
+    }
     if text.contains("tulis file") {
         return sse(&[
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"w1","function":{"name":"write","arguments":"{\"path\":\"out.txt\","}}]}}]}"#,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hasil\"}"}}]}}]}"#,
             r#"{"choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12}}"#,
         ]);
+    }
+    for (key, tokens) in [("usage-sedang", 20000), ("usage-tinggi", 30000)] {
+        if text.contains(key) {
+            return sse(&[
+                r#"{"choices":[{"delta":{"content":"ok"}}]}"#,
+                &format!(r#"{{"choices":[],"usage":{{"prompt_tokens":{tokens},"completion_tokens":10}}}}"#),
+            ]);
+        }
     }
     if text.contains("usage-besar") {
         return sse(&[
@@ -597,7 +611,9 @@ async fn overflow_compacts_and_retries() {
     no_error(&evs);
     assert_eq!(deltas(&evs), "Halo dunia");
     assert_eq!(summaries(&e.core, &e.s.id), 1);
-    assert!(e.bodies.lock().unwrap().last().unwrap().contains("Continue the unfinished task"));
+    // percakapan terbaru tetap dikirim utuh di samping ringkasan, jadi tidak perlu ajakan untuk melanjutkan
+    let last = e.bodies.lock().unwrap().last().unwrap().clone();
+    assert!(last.contains("most recent messages follow unchanged") && last.contains("kepenuhan sekarang"), "{last}");
     e.cleanup();
 }
 
@@ -867,4 +883,38 @@ async fn ask_user_waits_for_the_answer_even_in_bypass() {
     no_error(&evs);
     let bodies = e.bodies.lock().unwrap();
     assert!(bodies.last().unwrap().contains("pakai B"), "{}", bodies.last().unwrap());
+}
+
+#[tokio::test]
+async fn tool_calls_in_one_response_run_at_the_same_time() {
+    let e = setup("parallel").await;
+    e.core.set_session_permission(&e.s.id, "bypass").unwrap();
+    let t = std::time::Instant::now();
+    let evs = e.turn("dua paralel").await;
+    no_error(&evs);
+    assert!(t.elapsed() < std::time::Duration::from_millis(1800), "dua sleep 1 detik harus berjalan bersamaan: {:?}", t.elapsed());
+    let msgs = e.core.get_messages(&e.s.id).unwrap();
+    let tool = msgs.iter().find(|m| m.role == "tool").unwrap();
+    assert_eq!(tool.parts.len(), 2);
+    assert_eq!((tool.parts[0]["id"].as_str(), tool.parts[1]["id"].as_str()), (Some("p1"), Some("p2")), "urutan hasil mengikuti urutan panggilan");
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn background_summary_is_swapped_in_when_compaction_is_due() {
+    let e = setup("background").await;
+    e.core.set_model_window(&e.p.id, "alpha-1", 40000).unwrap();
+    e.core.refresh_models(&e.p.id).await.unwrap();
+    e.turn("usage-sedang satu").await; // 20000 token: dekat batas kompaksi (27200), ringkasan background dimulai di giliran berikut
+    e.turn("usage-sedang dua").await;
+    e.turn("usage-tinggi tiga").await; // 30000 token: kompaksi dibutuhkan di giliran berikut
+    let evs = e.turn("empat").await;
+    no_error(&evs);
+    assert_eq!(summaries(&e.core, &e.s.id), 1);
+    let bodies = e.bodies.lock().unwrap().clone();
+    let summary_requests = bodies.iter().filter(|b| b.contains("<conversation>")).count();
+    assert_eq!(summary_requests, 1, "ringkasan sudah dibuat di background, tidak diminta lagi saat kompaksi");
+    let last = bodies.last().unwrap();
+    assert!(last.contains("most recent messages follow unchanged") && last.contains("empat"), "{last}");
+    e.cleanup();
 }

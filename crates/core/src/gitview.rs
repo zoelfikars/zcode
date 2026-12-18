@@ -80,6 +80,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     }
     let mut c = Command::new("git");
     c.args(FLAGS).args(args).current_dir(dir).envs(ENV);
+    if std::env::var_os("APPDIR").is_some() {
+        c.env_remove("LD_LIBRARY_PATH");
+    }
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     crate::tools::new_group(&mut c);
     let failed = |e: std::io::Error| Error::msg(format!("git tidak bisa dijalankan: {e}"));

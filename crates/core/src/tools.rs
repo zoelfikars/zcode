@@ -114,6 +114,19 @@ unique in the file unless replace_all is true. Read the file first. Requires use
             }),
         },
         ToolDef {
+            name: "patch".into(),
+            description: "Apply changes to several files (or several places in one file) in one call. Format:\n\
+*** Begin Patch\n*** Add File: path   (every following line starts with +)\n*** Update File: path   (optional `*** Move to: new/path`, then hunks)\n\
+*** Delete File: path\n*** End Patch\n\
+A hunk starts with `@@ <a line of context, e.g. the enclosing function>`; its lines start with a space (unchanged), - (remove) or + (add). \
+Give a few lines of unchanged context around each change. Prefer this over many edit calls when changing several places. Requires user permission.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {"patch": {"type": "string", "description": "The whole patch, from *** Begin Patch to *** End Patch"}},
+                "required": ["patch"]
+            }),
+        },
+        ToolDef {
             name: "write".into(),
             description: "Create a file or overwrite it completely with the given content. Parent folders are created. \
 Prefer edit for small changes to existing files. Requires user permission.".into(),
@@ -130,14 +143,30 @@ Prefer edit for small changes to existing files. Requires user permission.".into
             name: "bash".into(),
             description: "Run a shell command in the working directory and return its output and exit code. \
 On Windows the shell is PowerShell; elsewhere sh. Use for builds, tests, git and other commands. \
-Requires user permission.".into(),
+A command still running after its timeout is not killed: it moves to the background and you get its id; call wait with that id \
+when you need the result (do not poll). Set background to true for dev servers and other long-running commands. \
+Very long output is cut and the full text is saved to a file whose path is shown. Requires user permission.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "command": {"type": "string", "description": "Command to run"},
-                    "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (default 120000, max 600000)"}
+                    "timeout_ms": {"type": "integer", "description": "How long to wait for it in milliseconds (default 120000, max 600000); after that it keeps running in the background"},
+                    "background": {"type": "boolean", "description": "Return right away and keep the command running in the background"}
                 },
                 "required": ["command"]
+            }),
+        },
+        ToolDef {
+            name: "wait".into(),
+            description: "Wait for a command that moved to the background and return its new output and exit code. \
+Only use it when you need the result before continuing.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "Id of the background command (shell_…)"},
+                    "timeout_ms": {"type": "integer", "description": "Max time to wait in milliseconds (default 120000, max 600000)"}
+                },
+                "required": ["id"]
             }),
         },
     ]
@@ -150,12 +179,21 @@ pub fn is_known(name: &str) -> bool {
 
 /// Tool yang mengubah sesuatu dan karena itu butuh izin (kecuali mode mengizinkan).
 pub fn needs_permission(name: &str) -> bool {
-    matches!(name, "edit" | "write" | "bash") || name.starts_with("mcp__") // tool luar: selalu minta izin
+    matches!(name, "edit" | "write" | "patch" | "bash") || name.starts_with("mcp__") // tool luar: selalu minta izin
 }
 
 /// Tool edit file (boleh otomatis di mode "accept_edits").
 pub fn is_edit(name: &str) -> bool {
-    matches!(name, "edit" | "write")
+    matches!(name, "edit" | "write" | "patch")
+}
+
+/// Path file yang akan diubah sebuah panggilan tool edit (untuk checkpoint rewind).
+pub fn edit_paths(name: &str, args: &Value) -> Vec<String> {
+    match name {
+        "edit" | "write" => args.get("path").and_then(Value::as_str).map(str::to_string).into_iter().collect(),
+        "patch" => crate::patch::paths(args.get("patch").and_then(Value::as_str).unwrap_or("")),
+        _ => vec![],
+    }
 }
 
 /// Tool yang mengubah apa pun (ditolak di mode "plan").
@@ -227,7 +265,8 @@ pub fn execute(folder: &Path, name: &str, args: &Value) -> Result<String> {
         "grep" => grep(folder, serde_json::from_value(args.clone())?)?,
         "edit" => edit(folder, serde_json::from_value(args.clone())?)?,
         "write" => write(folder, serde_json::from_value(args.clone())?)?,
-        "bash" => return Err(Error::msg("bash dijalankan lewat run_bash (async)")),
+        "patch" => crate::patch::apply(folder, args["patch"].as_str().ok_or_else(|| Error::msg("patch is required"))?)?,
+        "bash" | "wait" => return Err(Error::msg("bash dan wait dijalankan lewat run_bash (async)")),
         other => return Err(Error::msg(format!("tool tidak dikenal: {other}"))),
     };
     Ok(truncate(out))
@@ -296,6 +335,7 @@ fn execute_remote(r: &Remote, name: &str, args: Value) -> Result<String> {
             let created = r.write(&a.path, a.content.as_bytes())?;
             format!("{} {} ({} lines)", if created { "Created" } else { "Overwrote" }, a.path, a.content.lines().count())
         }
+        "patch" => return Err(Error::msg("patch is not available on SSH projects; use edit")),
         other => return Err(Error::msg(format!("tool tidak dikenal: {other}"))),
     })
 }
@@ -312,6 +352,45 @@ pub(crate) fn truncate(mut s: String) -> String {
         s.push_str("\n…[output truncated]");
     }
     s
+}
+
+/// Tempat output bash yang terlalu panjang disimpan utuh supaya model bisa membaca bagian yang terpotong.
+fn output_dir() -> PathBuf {
+    std::env::temp_dir().join("zcode-tool-output")
+}
+
+/// Potong `text` ke batas kirim, dan simpan versi utuhnya ke file (dihapus setelah 7 hari) kalau bukan sesi SSH.
+fn spill(folder: &Path, text: String) -> String {
+    let n = text.chars().count();
+    if n <= MAX_OUTPUT {
+        return text;
+    }
+    let head: String = text.chars().take(MAX_OUTPUT).collect();
+    let saved = remote(folder).is_none().then(|| {
+        let dir = output_dir();
+        fs::create_dir_all(&dir).ok()?;
+        let week = std::time::Duration::from_secs(7 * 24 * 3600);
+        for e in fs::read_dir(&dir).ok()?.flatten() {
+            if e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > week) {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+        let file = dir.join(format!("bash_{}.txt", uuid::Uuid::new_v4().simple()));
+        fs::write(&file, &text).ok()?;
+        Some(file)
+    });
+    match saved.flatten() {
+        Some(f) => format!("{head}\n…[output truncated: showing the first {MAX_OUTPUT} of {n} characters; full output saved to {} — use read or grep on it]", f.display()),
+        None => format!("{head}\n…[output truncated]"),
+    }
+}
+
+/// Seperti `resolve`, tapi file di folder output bash juga boleh dibaca.
+fn resolve_read(root: &Path, rel: &str) -> Result<PathBuf> {
+    match Path::new(rel).canonicalize() {
+        Ok(p) if Path::new(rel).is_absolute() && output_dir().canonicalize().is_ok_and(|d| p.starts_with(d)) => Ok(p),
+        _ => resolve(root, rel),
+    }
 }
 
 /// Resolve `rel` di dalam `root`; tolak apa pun yang keluar dari root.
@@ -338,7 +417,7 @@ fn walker(base: &Path) -> ignore::Walk {
         .build()
 }
 
-fn looks_binary(bytes: &[u8]) -> bool {
+pub(crate) fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|&b| b == 0)
 }
 
@@ -350,7 +429,7 @@ struct ReadArgs {
 }
 
 fn read(root: &Path, a: ReadArgs) -> Result<String> {
-    let p = resolve(root, &a.path)?;
+    let p = resolve_read(root, &a.path)?;
     if p.is_dir() {
         let mut names: Vec<String> = fs::read_dir(&p)?
             .filter_map(|e| e.ok())
@@ -445,7 +524,7 @@ struct GrepArgs {
 }
 
 fn grep(root: &Path, a: GrepArgs) -> Result<String> {
-    let base = resolve(root, a.path.as_deref().unwrap_or("."))?;
+    let base = resolve_read(root, a.path.as_deref().unwrap_or("."))?;
     let re = RegexBuilder::new(&a.pattern)
         .case_insensitive(a.ignore_case.unwrap_or(false))
         .build()
@@ -627,7 +706,11 @@ fn replaced(bytes: Vec<u8>, a: &EditArgs) -> Result<(String, usize)> {
     let crlf = content.contains("\r\n");
     let norm = |s: &str| if crlf { s.replace("\r\n", "\n").replace('\n', "\r\n") } else { s.to_string() };
     let (old, new) = (norm(&a.old_string), norm(&a.new_string));
-    let count = content.matches(&old).count();
+    let mut ranges: Vec<(usize, usize)> = content.match_indices(&old).map(|(i, m)| (i, i + m.len())).collect();
+    if ranges.is_empty() {
+        ranges = fuzzy_ranges(&content, &a.old_string);
+    }
+    let count = ranges.len();
     if count == 0 {
         return Err(Error::msg("old_string tidak ditemukan; pastikan teksnya persis sama (spasi/indentasi). Baca file dulu."));
     }
@@ -637,8 +720,50 @@ fn replaced(bytes: Vec<u8>, a: &EditArgs) -> Result<(String, usize)> {
             "old_string cocok di {count} tempat; tambahkan konteks agar unik atau set replace_all"
         )));
     }
-    let updated = if all { content.replace(&old, &new) } else { content.replacen(&old, &new, 1) };
+    let mut updated = String::with_capacity(content.len());
+    let mut at = 0;
+    for &(start, end) in ranges.iter().take(if all { count } else { 1 }) {
+        updated.push_str(&content[at..start]);
+        updated.push_str(&new);
+        at = end;
+    }
+    updated.push_str(&content[at..]);
     Ok((updated, if all { count } else { 1 }))
+}
+
+/// Variasi Unicode yang sering salah ketik model: kutip, tanda hubung, dan spasi khusus.
+fn plain(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{2018}'..='\u{201B}' => '\'',
+            '\u{201C}'..='\u{201F}' => '"',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// Cadangan kalau pencocokan persis gagal: cocokkan per baris dengan mengabaikan spasi di ujung baris dan variasi Unicode.
+fn fuzzy_ranges(content: &str, old: &str) -> Vec<(usize, usize)> {
+    let key = |l: &str| plain(l.trim_end());
+    let want: Vec<String> = old.trim_end_matches('\n').split('\n').map(|l| key(l.trim_end_matches('\r'))).collect();
+    let (mut lines, mut pos) = (Vec::new(), 0);
+    for l in content.split_inclusive('\n') {
+        let text = l.trim_end_matches('\n').trim_end_matches('\r');
+        lines.push((pos, pos + text.len(), key(text)));
+        pos += l.len();
+    }
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i + want.len() <= lines.len() {
+        if lines[i..i + want.len()].iter().zip(&want).all(|(l, w)| &l.2 == w) {
+            out.push((lines[i].0, lines[i + want.len() - 1].1));
+            i += want.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -679,18 +804,29 @@ const BASH_PIPE_CAP: usize = 256 * 1024;
 struct BashArgs {
     command: String,
     timeout_ms: Option<u64>,
+    background: Option<bool>,
 }
 
-async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R) -> Vec<u8> {
+/// Membaca pipe sampai habis. Potongan yang valid UTF-8 juga dikirim ke `live` selagi proses jalan.
+async fn drain<R: tokio::io::AsyncRead + Unpin>(mut r: R, live: tokio::sync::mpsc::UnboundedSender<String>) -> Vec<u8> {
     use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
+    let (mut out, mut carry) = (Vec::new(), Vec::new());
     let mut buf = [0u8; 8192];
     while let Ok(n) = r.read(&mut buf).await {
         if n == 0 {
             break;
         }
         if out.len() < BASH_PIPE_CAP {
-            out.extend_from_slice(&buf[..n.min(BASH_PIPE_CAP - out.len())]);
+            let k = n.min(BASH_PIPE_CAP - out.len());
+            out.extend_from_slice(&buf[..k]);
+            carry.extend_from_slice(&buf[..k]);
+            // karakter multibyte yang terpotong ditahan sampai potongan berikutnya
+            let end = match std::str::from_utf8(&carry) {
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                _ => carry.len(),
+            };
+            let _ = live.send(String::from_utf8_lossy(&carry[..end]).into_owned());
+            carry.drain(..end);
         }
     }
     out
@@ -723,14 +859,114 @@ pub(crate) fn kill_tree(pid: Option<u32>) {
     }
 }
 
+/// Perintah yang pindah ke background: outputnya terkumpul di sini sampai `wait` mengambilnya.
+struct Bg {
+    out: std::sync::Mutex<String>,
+    read: std::sync::atomic::AtomicUsize,
+    status: std::sync::Mutex<Option<String>>,
+}
+
+static BG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<Bg>>>> = std::sync::OnceLock::new();
+
+fn background(
+    mut child: tokio::process::Child,
+    out_task: tokio::task::JoinHandle<Vec<u8>>,
+    err_task: tokio::task::JoinHandle<Vec<u8>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    seen: String,
+) -> String {
+    let id = format!("shell_{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    let bg = std::sync::Arc::new(Bg { read: seen.len().into(), out: std::sync::Mutex::new(seen), status: Default::default() });
+    BG.get_or_init(Default::default).lock().expect("bg mutex").insert(id.clone(), bg.clone());
+    tokio::spawn(async move {
+        let st = loop {
+            tokio::select! {
+                Some(t) = rx.recv() => bg.out.lock().expect("bg out").push_str(&t),
+                r = child.wait() => break r,
+            }
+        };
+        let _ = (out_task.await, err_task.await);
+        while let Ok(t) = rx.try_recv() {
+            bg.out.lock().expect("bg out").push_str(&t);
+        }
+        *bg.status.lock().expect("bg status") = Some(match st {
+            Ok(s) => format!("exit code: {}", s.code().unwrap_or(-1)),
+            Err(e) => format!("error: {e}"),
+        });
+    });
+    id
+}
+
+#[derive(Deserialize)]
+struct WaitArgs {
+    id: String,
+    timeout_ms: Option<u64>,
+}
+
+/// Tunggu perintah background sampai selesai (atau habis waktu), dan kembalikan output barunya.
+pub async fn run_wait(folder: &Path, args: &Value, cancel: &tokio::sync::Notify, live: &mut (dyn FnMut(String) + Send)) -> BashOutcome {
+    let fail = |m: String| BashOutcome { text: m, is_error: true, cancelled: false };
+    let Ok(a) = serde_json::from_value::<WaitArgs>(args.clone()) else { return fail("Error: id is required".into()) };
+    let Some(bg) = BG.get().and_then(|m| m.lock().expect("bg mutex").get(&a.id).cloned()) else {
+        return fail(format!("Error: no background command with id {}", a.id));
+    };
+    let limit = std::time::Duration::from_millis(a.timeout_ms.unwrap_or(BASH_DEFAULT_MS).clamp(1000, BASH_MAX_MS));
+    let deadline = tokio::time::sleep(limit);
+    let stop = cancel.notified();
+    tokio::pin!(deadline, stop);
+    let take = |bg: &Bg| {
+        let out = bg.out.lock().expect("bg out");
+        let from = bg.read.swap(out.len(), std::sync::atomic::Ordering::Relaxed);
+        out[from..].to_string()
+    };
+    let mut text = String::new();
+    let status = loop {
+        let fresh = take(&bg);
+        if !fresh.is_empty() {
+            live(fresh.clone());
+            text.push_str(&fresh);
+        }
+        if let Some(s) = bg.status.lock().expect("bg status").clone() {
+            let fresh = take(&bg);
+            text.push_str(&fresh);
+            BG.get().map(|m| m.lock().expect("bg mutex").remove(&a.id));
+            break Some(s);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            _ = &mut deadline => break None,
+            _ = &mut stop => return BashOutcome { text: "Cancelled by user.".into(), is_error: true, cancelled: true },
+        }
+    };
+    let mut text = spill(folder, text.trim_end().to_string());
+    match status {
+        Some(s) => {
+            let failed = !s.starts_with("exit code: 0");
+            text.push_str(&format!("\n[{s}]"));
+            BashOutcome { text: text.trim_start().to_string(), is_error: failed, cancelled: false }
+        }
+        None => {
+            text.push_str(&format!("\n[still running after waiting {} s; call wait again if you need it]", limit.as_secs()));
+            BashOutcome { text: text.trim_start().to_string(), is_error: false, cancelled: false }
+        }
+    }
+}
+
 /// Jalankan perintah shell di `folder`. Tidak disandbox: karena itu selalu lewat izin.
 pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify) -> BashOutcome {
+    run_bash_live(folder, args, cancel, &mut |_| {}).await
+}
+
+/// Seperti `run_bash`, tapi output dikirim ke `live` selagi proses berjalan (digabung tiap 50 ms supaya UI tidak kebanjiran).
+pub async fn run_bash_live(folder: &Path, args: &Value, cancel: &tokio::sync::Notify, live: &mut (dyn FnMut(String) + Send)) -> BashOutcome {
     let fail = |m: String| BashOutcome { text: m, is_error: true, cancelled: false };
     let a: BashArgs = match serde_json::from_value(args.clone()) {
         Ok(a) => a,
         Err(e) => return fail(format!("Error: argumen tidak valid: {e}")),
     };
     let timeout = std::time::Duration::from_millis(a.timeout_ms.unwrap_or(BASH_DEFAULT_MS).clamp(1000, BASH_MAX_MS));
+    // `background`: hanya diberi kesempatan sebentar selesai sendiri, lalu pindah ke background.
+    let wait_for = if a.background == Some(true) { std::time::Duration::from_millis(1500) } else { timeout };
 
     #[cfg(windows)]
     let local = || {
@@ -745,6 +981,9 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
     let local = || {
         let mut c = tokio::process::Command::new("sh");
         c.args(["-c", &a.command]);
+        if std::env::var_os("APPDIR").is_some() {
+            c.env_remove("LD_LIBRARY_PATH");
+        }
         c
     };
     let mut cmd = match remote(folder) {
@@ -773,19 +1012,41 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
     };
     let pid = child.id();
     let _tracked = remote(folder).zip(pid).map(|(r, pid)| r.track(pid));
-    let out_task = tokio::spawn(drain(child.stdout.take().expect("piped")));
-    let err_task = tokio::spawn(drain(child.stderr.take().expect("piped")));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let out_task = tokio::spawn(drain(child.stdout.take().expect("piped"), tx.clone()));
+    let err_task = tokio::spawn(drain(child.stderr.take().expect("piped"), tx));
 
     enum End {
         Exit(std::io::Result<std::process::ExitStatus>),
         Timeout,
         Cancelled,
     }
-    let end = tokio::select! {
-        r = child.wait() => End::Exit(r),
-        _ = tokio::time::sleep(timeout) => End::Timeout,
-        _ = cancel.notified() => End::Cancelled,
+    let mut seen = String::new();
+    let end = {
+        let (wait, deadline, stop) = (child.wait(), tokio::time::sleep(wait_for), cancel.notified());
+        tokio::pin!(wait, deadline, stop);
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(50));
+        let mut buf = String::new();
+        loop {
+            tokio::select! {
+                r = &mut wait => break End::Exit(r),
+                _ = &mut deadline => break End::Timeout,
+                _ = &mut stop => break End::Cancelled,
+                Some(t) = rx.recv() => {
+                    seen.push_str(&t);
+                    buf.push_str(&t);
+                }
+                _ = tick.tick() => if !buf.is_empty() { live(std::mem::take(&mut buf)) },
+            }
+        }
     };
+    // Habis waktu tunggu: perintah lokal tidak dibunuh, tapi dilanjutkan di background.
+    if matches!(end, End::Timeout) && remote(folder).is_none() {
+        let text = spill(folder, seen.trim_end().to_string());
+        let id = background(child, out_task, err_task, rx, seen);
+        let note = format!("[still running after {} s; moved to the background as {id}. Use wait with this id when you need the result; it keeps running meanwhile]", wait_for.as_secs());
+        return BashOutcome { text: if text.is_empty() { note } else { format!("{text}\n{note}") }, is_error: false, cancelled: false };
+    }
     if !matches!(end, End::Exit(_)) {
         kill_tree(pid);
         let _ = child.kill().await;
@@ -801,20 +1062,23 @@ pub async fn run_bash(folder: &Path, args: &Value, cancel: &tokio::sync::Notify)
         text.push_str("[stderr]\n");
         text.push_str(stderr.trim_end());
     }
+    // Status ikut di akhir setelah pemotongan, supaya exit code tidak ikut terbuang saat output panjang.
     match end {
         End::Exit(Ok(st)) => {
             let code = st.code().unwrap_or(-1);
+            let mut text = spill(folder, text);
             if code != 0 {
                 text.push_str(&format!("\n[exit code: {code}]"));
             } else if text.is_empty() {
                 text = "(no output)".into();
             }
-            BashOutcome { text: truncate(text), is_error: code != 0, cancelled: false }
+            BashOutcome { text, is_error: code != 0, cancelled: false }
         }
         End::Exit(Err(e)) => fail(format!("Error: {e}")),
         End::Timeout => {
+            let mut text = spill(folder, text);
             text.push_str(&format!("\n[timed out after {} s and was killed]", timeout.as_secs()));
-            BashOutcome { text: truncate(text), is_error: true, cancelled: false }
+            BashOutcome { text, is_error: true, cancelled: false }
         }
         End::Cancelled => BashOutcome { text: "Cancelled by user.".into(), is_error: true, cancelled: true },
     }
@@ -888,6 +1152,16 @@ mod tests {
     }
 
     #[test]
+    fn edit_falls_back_to_lines_ignoring_trailing_space_and_unicode() {
+        let d = fixture();
+        let f = d.join("u.txt");
+        fs::write(&f, "a = ‘x’  \nb = 1\nc = 2\n").unwrap();
+        execute(&d, "edit", &json!({"path": "u.txt", "old_string": "a = 'x'\nb = 1", "new_string": "a = 'y'\nb = 2"})).unwrap();
+        assert_eq!(fs::read_to_string(&f).unwrap(), "a = 'y'\nb = 2\nc = 2\n");
+        assert!(execute(&d, "edit", &json!({"path": "u.txt", "old_string": "zzz", "new_string": "q"})).is_err());
+    }
+
+    #[test]
     fn write_creates_nested_and_is_sandboxed() {
         let d = fixture();
         let r = execute(&d, "write", &json!({"path": "new/dir/x.txt", "content": "a\nb\n"})).unwrap();
@@ -898,6 +1172,31 @@ mod tests {
             assert!(execute(&d, "write", &json!({"path": bad, "content": "x"})).is_err(), "{bad} harus ditolak");
         }
         assert!(!d.parent().unwrap().join("outside.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_command_moves_to_background_and_wait_collects_it() {
+        let d = fixture();
+        let n = tokio::sync::Notify::new();
+        let r = run_bash(&d, &json!({"command": "echo first; sleep 2; echo second; exit 4", "timeout_ms": 1000}), &n).await;
+        assert!(!r.is_error && r.text.contains("first") && r.text.contains("moved to the background as shell_"), "{}", r.text);
+        let id = r.text.split("background as ").nth(1).and_then(|t| t.split('.').next()).and_then(|t| t.split(' ').next()).unwrap().to_string();
+        let w = run_wait(&d, &json!({"id": id}), &n, &mut |_| {}).await;
+        assert!(w.is_error && w.text.contains("second") && w.text.ends_with("[exit code: 4]"), "{}", w.text);
+        assert!(run_wait(&d, &json!({"id": id}), &n, &mut |_| {}).await.text.contains("no background command"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn long_bash_output_keeps_exit_code_and_is_saved() {
+        let d = fixture();
+        let r = run_bash(&d, &json!({"command": "yes x | head -n 40000; exit 3"}), &tokio::sync::Notify::new()).await;
+        assert!(r.is_error && r.text.ends_with("[exit code: 3]"), "{}", &r.text[r.text.len().saturating_sub(200)..]);
+        let file = r.text.split("saved to ").nth(1).and_then(|t| t.split(" —").next()).expect("path di penanda");
+        assert_eq!(fs::read_to_string(file).unwrap().lines().count(), 40000);
+        // file itu bisa dibaca lewat tool read walau di luar folder project
+        assert!(execute(&d, "read", &json!({"path": file, "limit": 1})).unwrap().contains("x"));
     }
 
     #[tokio::test]

@@ -51,7 +51,7 @@ export class TermState {
       const key = e.key.toLowerCase();
       if (key === 'c' && x.hasSelection()) {
         void navigator.clipboard.writeText(x.getSelection());
-        x.clearSelection();
+        if (!e.shiftKey) x.clearSelection(); // Ctrl+C: seleksi dilepas supaya Ctrl+C berikutnya jadi interrupt
         return false;
       }
       return key !== 'v';

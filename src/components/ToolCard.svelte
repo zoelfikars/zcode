@@ -10,12 +10,22 @@
     result,
     pending = false,
     awaiting = false,
+    live = '',
     grouped = false,
-  }: { call: Call; result?: Result; pending?: boolean; awaiting?: boolean; grouped?: boolean } = $props();
+  }: { call: Call; result?: Result; pending?: boolean; awaiting?: boolean; live?: string; grouped?: boolean } = $props();
+
+  // svelte-ignore non_reactive_update
+  let tail: HTMLPreElement | undefined;
+  // ikuti output baru kecuali user scroll ke atas
+  let stick = true;
+  $effect(() => {
+    live;
+    if (tail && stick) tail.scrollTop = tail.scrollHeight;
+  });
 
   const MAX = 6000;
-  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', bash: 'Run', task: 'Subagent', skill: 'Skill', browser_open: 'Open page', browser_screenshot: 'Screenshot', browser_click: 'Click', browser_type: 'Type', browser_scroll: 'Scroll', terminal_read: 'Read terminal', web_search: 'Search web', web_fetch: 'Fetch page', ask_user: 'Question' };
-  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', bash: 'terminal', task: 'search', skill: 'file', web_search: 'globe', web_fetch: 'globe', ask_user: 'chat' };
+  const LABEL: Record<string, string> = { read: 'Read', glob: 'Find files', grep: 'Search', edit: 'Edit', write: 'Write', patch: 'Patch', bash: 'Run', wait: 'Wait', task: 'Subagent', skill: 'Skill', browser_open: 'Open page', browser_screenshot: 'Screenshot', browser_click: 'Click', browser_type: 'Type', browser_scroll: 'Scroll', terminal_read: 'Read terminal', web_search: 'Search web', web_fetch: 'Fetch page', ask_user: 'Question' };
+  const ICON: Record<string, string> = { read: 'file', glob: 'search', grep: 'search', edit: 'pencil', write: 'file', patch: 'pencil', bash: 'terminal', task: 'search', skill: 'file', web_search: 'globe', web_fetch: 'globe', ask_user: 'chat' };
 
   const a = $derived((typeof call.args === 'object' && call.args ? call.args : {}) as Record<string, any>);
   const summary = $derived.by(() => {
@@ -28,6 +38,8 @@
       case 'browser_type': return String(a.text ?? '');
       case 'browser_scroll': return `${a.pixels} px`;
       case 'terminal_read': return a.terminal ? `Terminal ${a.terminal}` : '';
+      case 'patch': return [...String(a.patch ?? '').matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map((m) => m[1]).join(', ');
+      case 'wait': return String(a.id ?? '');
       case 'bash': return String(a.command ?? '').split('\n')[0];
       case 'grep': return `${a.pattern ?? ''}${a.path ? ` in ${a.path}` : ''}`;
       case 'glob': return String(a.pattern ?? '');
@@ -45,7 +57,7 @@
   const showsDiff = $derived((call.name === 'edit' || call.name === 'write') && !denied);
 </script>
 
-<details class="tool {state}" open={!grouped && showsDiff && state !== 'idle' && !awaiting}>
+<details class="tool {state}" open={(!grouped && showsDiff && state !== 'idle' && !awaiting) || (call.name === 'bash' && state === 'run' && !!live)}>
   <summary>
     <span class="ti">
       {#if state === 'run'}<span class="spin"></span>
@@ -65,6 +77,8 @@
         <DiffView removed={String(a.old_string ?? '')} added={String(a.new_string ?? '')} />
       {:else if call.name === 'write'}
         <DiffView added={String(a.content ?? '')} />
+      {:else if call.name === 'patch'}
+        <pre class="cmd">{a.patch ?? ''}</pre>
       {:else if call.name === 'bash'}
         <pre class="cmd">{a.command ?? ''}</pre>
       {/if}
@@ -72,6 +86,8 @@
         <pre class="res">{out}</pre>
       {:else if result}
         <div class="rline">{result.content}</div>
+      {:else if live}
+        <pre class="res live" bind:this={tail} onscroll={() => (stick = tail!.scrollHeight - tail!.scrollTop - tail!.clientHeight < 40)}>{live}</pre>
       {:else if pending}
         <div class="rline">Waiting…</div>
       {/if}

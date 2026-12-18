@@ -170,7 +170,8 @@
     const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(t);
     const cmd = m && a ? matchCommands(m[1], a.kind, custom).find((c) => c.name === m[1].toLowerCase()) : undefined;
     if (cmd && !cmd.custom && !m![2]) return void runCommand(cmd);
-    if (store.busy || !ready) return;
+    if (store.busy) return void store.steer();
+    if (!ready) return;
     if (cmd?.custom) store.input = expandCommand(cmd.custom.body, m![2] ?? '');
     store.submit();
   }
@@ -229,6 +230,7 @@
         <textarea bind:this={ta} bind:value={store.input} onpaste={onPaste} oninput={track} onkeydown={onKey} onkeyup={track} onclick={track} rows="1"
           placeholder={!ready ? 'Select a model to start'
             : blocked ? 'Waiting for your permission…'
+            : store.busy ? 'Working… type to steer — Enter sends it at the next step'
             : planning ? 'Plan mode — the agent will not change anything…'
             : a.kind === 'chat' ? 'Message…  (/ for commands)'
             : hasFolder ? 'Ask about this project…  (@ to tag a file, / for commands)'
@@ -236,6 +238,9 @@
         <div class="cfoot">
           {#if hasFolder}
             <button class="icon-btn" title="Attach a file from the project" onclick={attach}><Icon name="paperclip" size={16} /></button>
+          {:else if a.kind === 'chat'}
+            <button class="icon-btn" title="Attach files" onclick={() => store.pickAttachments(false)}><Icon name="paperclip" size={16} /></button>
+            <button class="icon-btn" title="Attach a folder" onclick={() => store.pickAttachments(true)}><Icon name="folder" size={16} /></button>
           {/if}
           <span class="sp"></span>
           {#if store.busy}

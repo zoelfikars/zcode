@@ -130,6 +130,11 @@ async fn ssh_disconnect(host: String) -> Res<()> {
 }
 
 #[tauri::command]
+async fn read_attachments(paths: Vec<String>) -> Res<Vec<zcode_core::paste::Pasted>> {
+    blocking(move || zcode_core::paste::from_paths(&paths)).await
+}
+
+#[tauri::command]
 async fn list_project_files(folder: String) -> Res<Vec<String>> {
     // Jalan di thread terpisah supaya UI tidak macet di project besar.
     tokio::task::spawn_blocking(move || zcode_core::tools::list_files(std::path::Path::new(&folder)))
@@ -291,9 +296,16 @@ async fn git_branch(folder: String) -> Res<Option<String>> {
 }
 
 #[tauri::command]
+fn steer_message(s: State<'_, AppState>, session_id: String, text: String) {
+    s.core.steer(&session_id, &text);
+}
+
+#[tauri::command]
 fn stop_generation(s: State<'_, AppState>, session_id: String) {
+    s.core.clear_steers(&session_id);
     if let Some(n) = s.running.lock().expect("running mutex").get(&session_id) {
-        n.notify_one();
+        n.notify_waiters(); // semua tool yang sedang menunggu (berjalan bersamaan)
+        n.notify_one(); // dan yang belum sempat menunggu
     }
 }
 
@@ -494,6 +506,7 @@ fn main() {
             ssh_needs_password,
             set_session_folder,
             list_project_files,
+            read_attachments,
             list_tools,
             list_commands,
             create_command,
@@ -510,6 +523,7 @@ fn main() {
             context_usage,
             send_message,
             stop_generation,
+            steer_message,
             compact_session,
             respond_permission,
             reset_permissions,

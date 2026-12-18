@@ -50,6 +50,12 @@ pub struct Core {
     /// Tool yang sudah "always allow" per sesi (hanya di memori).
     pub(crate) always: Mutex<HashMap<String, HashSet<String>>>,
     pub(crate) retry_base_ms: std::sync::atomic::AtomicU64,
+    /// sesi -> pesan yang dikirim user saat agent bekerja; disisipkan di batas langkah berikutnya
+    /// kunci per file: dua tool yang mengubah file yang sama tidak boleh berjalan bersamaan
+    pub(crate) file_locks: Mutex<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    /// sesi -> ringkasan kompaksi yang sedang/sudah dibuat di background
+    pub(crate) precomputed: Mutex<std::collections::HashMap<String, crate::compact::Precomputed>>,
+    pub(crate) steers: Mutex<std::collections::HashMap<String, Vec<String>>>,
     /// Koneksi MCP yang masih hidup dan error terakhirnya, per id server.
     pub(crate) mcp: Mutex<HashMap<String, std::sync::Arc<crate::mcp::McpClient>>>,
     pub(crate) mcp_errors: Mutex<HashMap<String, String>>,
@@ -71,7 +77,7 @@ impl Core {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'project'", []);
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN permission TEXT NOT NULL DEFAULT 'ask'", []);
         let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(15)).build()?;
-        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 1000.into(), mcp: Default::default(), mcp_errors: Default::default(), browser: Default::default() })
+        Ok(Self { db: Mutex::new(conn), http, pending: Default::default(), always: Default::default(), retry_base_ms: 2000.into(), steers: Default::default(), precomputed: Default::default(), file_locks: Default::default(), mcp: Default::default(), mcp_errors: Default::default(), browser: Default::default() })
     }
 
     pub fn set_browser(&self, browser: std::sync::Arc<dyn crate::browser::Browser>) {
@@ -241,7 +247,7 @@ impl Core {
 
     /// Langkah tool terbanyak dalam satu giliran; 0 = tanpa batas.
     pub fn max_steps(&self) -> usize {
-        match self.get_setting("max_steps").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(25) {
+        match self.get_setting("max_steps").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0) {
             0 => usize::MAX,
             n => n,
         }
@@ -388,27 +394,39 @@ impl Core {
 
     /// Riwayat untuk dikirim ke model. Tool-call yang tidak punya hasil (mis. dibatalkan atau app crash)
     /// diberi hasil sintetis supaya request tidak ditolak provider. Kalau tools dimatikan, bagian tool dibuang.
-    pub fn history(&self, session_id: &str, tools_on: bool) -> Result<Vec<ChatMessage>> {
-        let rows: Vec<(String, String)> = {
+    /// Riwayat yang dikirim ke model, lengkap dengan nomor urut tiap pesan: mulai dari ringkasan kompaksi terakhir,
+    /// disusul pesan terbaru yang dipertahankan utuh (`keep_from`), lalu pesan sesudah ringkasan.
+    pub(crate) fn history_rows(&self, session_id: &str) -> Result<Vec<(i64, ChatMessage)>> {
+        let rows: Vec<(i64, String, String)> = {
             let c = self.conn();
-            let mut s = c.prepare("SELECT role,parts FROM messages WHERE session_id=?1 ORDER BY seq")?;
-            s.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?
+            let mut s = c.prepare("SELECT seq,role,parts FROM messages WHERE session_id=?1 ORDER BY seq")?;
+            s.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<std::result::Result<_, _>>()?
         };
-        let msgs = rows.into_iter().map(|(role, parts)| {
+        let msgs = rows.into_iter().map(|(seq, role, parts)| {
             let raw: Vec<serde_json::Value> = serde_json::from_str(&parts).unwrap_or_default();
             let parts = raw
                 .into_iter()
                 .filter_map(|v| serde_json::from_value::<Part>(v).ok())
                 .filter(|p| !matches!(p, Part::Thinking { .. }))
                 .collect();
-            ChatMessage { role, parts }
+            (seq, ChatMessage { role, parts })
         })
         // pesan yang isinya hanya penalaran (mis. dihentikan di tengah jalan) tidak boleh terkirim kosong
-        .filter(|m: &ChatMessage| !m.parts.is_empty())
+        .filter(|(_, m): &(i64, ChatMessage)| !m.parts.is_empty())
         .collect::<Vec<_>>();
-        // Mulai dari ringkasan kompaksi terakhir; pesan sebelumnya tetap tampil di UI tapi tidak dikirim.
-        let start = msgs.iter().rposition(|m| m.parts.iter().any(|p| matches!(p, Part::Summary { .. }))).unwrap_or(0);
-        let msgs = msgs.into_iter().skip(start);
+        // Pesan sebelum ringkasan terakhir tetap tampil di UI tapi tidak dikirim, kecuali yang dipertahankan.
+        let Some(at) = msgs.iter().rposition(|(_, m)| m.parts.iter().any(|p| matches!(p, Part::Summary { .. }))) else {
+            return Ok(msgs);
+        };
+        let keep = msgs[at].1.parts.iter().find_map(|p| if let Part::Summary { keep_from, .. } = p { *keep_from } else { None });
+        let mut out = vec![msgs[at].clone()];
+        out.extend(msgs[..at].iter().filter(|(seq, _)| keep.is_some_and(|k| *seq >= k)).cloned());
+        out.extend(msgs[at + 1..].iter().cloned());
+        Ok(out)
+    }
+
+    pub fn history(&self, session_id: &str, tools_on: bool) -> Result<Vec<ChatMessage>> {
+        let msgs = self.history_rows(session_id)?.into_iter().map(|(_, m)| m);
         if tools_on {
             return Ok(repair_tool_pairs(msgs.collect()));
         }

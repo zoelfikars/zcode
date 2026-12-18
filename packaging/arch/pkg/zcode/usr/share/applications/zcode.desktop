@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=zcode
+Comment=AI coding agent
+Exec=zcode
+Icon=zcode
+Type=Application
+Categories=Development;
+Terminal=false
