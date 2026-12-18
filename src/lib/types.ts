@@ -61,6 +61,14 @@ export interface GitInfo {
   stashes: number;
 }
 
+export interface GitSshStatus {
+  remote: string;
+  host: string;
+  keys: string[];
+  isSsh: boolean;
+  onRemote: boolean;
+}
+
 export type GitOp =
   | { type: 'stage' | 'unstage'; paths: string[] }
   | { type: 'discard'; tracked: string[]; untracked: string[] }

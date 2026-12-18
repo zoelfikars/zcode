@@ -189,6 +189,12 @@ async fn mock(listener: TcpListener, bodies: Bodies) {
                 }
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 s.write_all(head.as_bytes()).await.unwrap();
+                if body.contains("macet-diam") {
+                    // provider yang berhenti mengirim tanpa menutup koneksi
+                    s.write_all(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"mikir\"}}]}\n\n").await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    return;
+                }
                 s.write_all(reply(&body).as_bytes()).await.unwrap();
             } else if first.starts_with("POST /mcp") {
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
@@ -916,5 +922,31 @@ async fn background_summary_is_swapped_in_when_compaction_is_due() {
     assert_eq!(summary_requests, 1, "ringkasan sudah dibuat di background, tidak diminta lagi saat kompaksi");
     let last = bodies.last().unwrap();
     assert!(last.contains("most recent messages follow unchanged") && last.contains("empat"), "{last}");
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn stop_ends_a_turn_whose_stream_has_gone_silent() {
+    let e = setup("stall").await;
+    let cancel = Arc::new(Notify::new());
+    let c2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        c2.notify_waiters(); // sama seperti tombol Stop di aplikasi
+        c2.notify_one();
+    });
+    let evs = tokio::time::timeout(std::time::Duration::from_secs(5), e.turn_with("macet-diam", |_, _| None, cancel))
+        .await
+        .expect("Stop harus mengakhiri giliran yang stream-nya diam");
+    no_error(&evs);
+    e.cleanup();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_stalls_ends_the_turn_with_an_error_and_keeps_the_partial_thinking() {
+    let e = setup("stall-timeout").await;
+    let evs = tokio::time::timeout(std::time::Duration::from_secs(600), e.turn("macet-diam")).await.expect("giliran harus berakhir");
+    assert!(evs.iter().any(|ev| matches!(ev, TurnEvent::Saved { message } if message.role == "assistant")), "pesan parsial harus sampai ke UI: {evs:?}");
+    assert!(errors(&evs).iter().any(|m| m.contains("stalled")), "{evs:?}");
     e.cleanup();
 }

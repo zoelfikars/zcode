@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, Pasted, GitInfo, GitOp, Decision } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, Pasted, GitInfo, GitSshStatus, GitOp, Decision } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -37,6 +37,9 @@ export const api = {
   deletePath: (folder: string, path: string) => invoke<void>('delete_path', { folder, path }),
   gitInfo: (folder: string) => invoke<GitInfo>('git_info', { folder }),
   gitOp: (folder: string, op: GitOp) => invoke<void>('git_op', { folder, op }),
+  gitSshStatus: (folder: string) => invoke<GitSshStatus>('git_ssh_status', { folder }),
+  gitPushWithUnlock: (folder: string, keyPath: string, passphrase: string, remember: boolean) =>
+    invoke<void>('git_push_with_unlock', { folder, keyPath, passphrase, remember }),
   gitCommitMessage: (id: string) => invoke<string>('git_commit_message', { id }),
   termOpen: (id: string, folder: string, cols: number, rows: number, on: (e: TermEvent) => void) => {
     const onEvent = new Channel<TermEvent>();

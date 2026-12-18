@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{LazyLock, Mutex, mpsc};
 use std::time::Duration;
 
 const MAX_DIFF_BYTES: usize = 200 * 1024;
@@ -39,8 +39,29 @@ pub struct Info {
     pub stashes: u32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshStatus {
+    pub remote: String,
+    pub host: String,
+    pub keys: Vec<String>,
+    pub is_ssh: bool,
+    pub on_remote: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unlock {
+    pub key_path: String,
+    pub passphrase: String,
+    pub remember: bool,
+}
+
+/// Passphrase yang diizinkan untuk sesi aplikasi ini saja.
+static UNLOCKED: LazyLock<Mutex<std::collections::HashMap<String, (String, String)>>> = LazyLock::new(Default::default);
+
 /// Aksi dari panel Changes. `paths` kosong = semuanya.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum Op {
     Stage { paths: Vec<String> },
@@ -68,7 +89,7 @@ pub struct Commit {
     pub subject: String,
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+fn git_with_env(dir: &Path, args: &[&str], extra: &[(String, String)]) -> Result<Vec<u8>> {
     // fsmonitor dimatikan: config repo tidak boleh bisa menjalankan program hanya karena dilihat.
     const FLAGS: [&str; 5] = ["-c", "core.fsmonitor=false", "-c", "core.quotepath=off", "--literal-pathspecs"];
     // tidak ada terminal: git tidak boleh menunggu password atau editor
@@ -80,6 +101,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     }
     let mut c = Command::new("git");
     c.args(FLAGS).args(args).current_dir(dir).envs(ENV);
+    for (key, value) in extra {
+        c.env(key, value);
+    }
     if std::env::var_os("APPDIR").is_some() {
         c.env_remove("LD_LIBRARY_PATH");
     }
@@ -102,6 +126,10 @@ fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         return Err(Error::msg(String::from_utf8_lossy(text).trim().to_string()));
     }
     Ok(out.stdout)
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    git_with_env(dir, args, &[])
 }
 
 fn text(dir: &Path, args: &[&str]) -> Result<String> {
@@ -130,6 +158,158 @@ pub fn info(folder: &Path) -> Result<Info> {
         }
     }
     Ok(info)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = home_dir()
+    {
+        return home.join(rest);
+    }
+    PathBuf::from(path)
+}
+
+fn parse_ssh_remote(remote: &str) -> Option<String> {
+    if let Some(rest) = remote.strip_prefix("ssh://") {
+        let authority = rest.split('/').next()?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    let (user_host, _) = remote.split_once(':')?;
+    user_host.rsplit_once('@').map(|(_, host)| host.to_string()).filter(|host| !host.is_empty() && !host.contains('/'))
+}
+
+fn config(root: &Path, key: &str) -> Option<String> {
+    text(root, &["config", "--get", key]).ok().map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+}
+
+fn ssh_keys(host: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Ok(out) = Command::new("ssh")
+        .args(["-G", host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some(path) = line.strip_prefix("identityfile ") {
+                let path = expand_home(path.trim());
+                if path.is_file() {
+                    keys.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    if let Some(home) = home_dir()
+        && let Ok(entries) = std::fs::read_dir(home.join(".ssh"))
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("id_") && !name.ends_with(".pub") && entry.path().is_file() {
+                keys.push(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
+    keys
+}
+
+/// Remote push dan key SSH lokal yang bisa dipakai untuk membukanya.
+pub fn ssh_status(folder: &Path) -> Result<SshStatus> {
+    let on_remote = crate::tools::remote(folder).is_some();
+    let root = root(folder)?;
+    let branch = text(&root, &["branch", "--show-current"]).unwrap_or_default().trim().to_string();
+    let mut remote_name = config(&root, &format!("branch.{branch}.remote")).unwrap_or_else(|| "origin".into());
+    if remote_name == "." {
+        remote_name = "origin".into();
+    }
+    if let Some(push_remote) = config(&root, &format!("branch.{branch}.pushRemote")) {
+        remote_name = push_remote;
+    }
+    let remote = text(&root, &["remote", "get-url", "--push", &remote_name])
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| config(&root, &format!("remote.{remote_name}.pushurl")))
+        .or_else(|| config(&root, &format!("remote.{remote_name}.url")))
+        .unwrap_or_default();
+    let host = parse_ssh_remote(&remote).unwrap_or_default();
+    let is_ssh = !host.is_empty();
+    let keys = if is_ssh && !on_remote { ssh_keys(&host) } else { Vec::new() };
+    Ok(SshStatus { remote, host, keys, is_ssh, on_remote })
+}
+
+fn push_env(status: &SshStatus, unlock: Option<&Unlock>) -> Result<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        env.push(("SSH_ASKPASS".into(), exe.to_string_lossy().into_owned()));
+        env.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
+    }
+    if cfg!(unix) && std::env::var_os("DISPLAY").is_none() {
+        env.push(("DISPLAY".into(), ":0".into()));
+    }
+    env.push(("GIT_SSH_VARIANT".into(), "ssh".into()));
+
+    let selected = unlock.map(|u| (u.key_path.clone(), u.passphrase.clone())).or_else(|| {
+        UNLOCKED.lock().ok().and_then(|keys| keys.get(&status.remote).cloned())
+    });
+    if let Some((key, passphrase)) = selected {
+        let key = expand_home(&key);
+        if !key.is_file() {
+            return Err(Error::msg("file SSH key tidak ditemukan"));
+        }
+        let key = key.to_string_lossy().into_owned();
+        env.push(("ZCODE_KEY_PATH".into(), key.clone()));
+        env.push(("ZCODE_KEY_PASSPHRASE".into(), passphrase));
+        env.push(("GIT_SSH_COMMAND".into(), format!("ssh -i {} -o IdentitiesOnly=yes", ssh::quote(&key))));
+        if let Some(unlock) = unlock
+            && unlock.remember
+        {
+            UNLOCKED.lock().map_err(|_| Error::msg("gagal menyimpan session SSH"))?.insert(status.remote.clone(), (key, unlock.passphrase.clone()));
+        }
+    } else {
+        env.push(("ZCODE_KEY_PATH".into(), String::new()));
+        env.push(("ZCODE_KEY_PASSPHRASE".into(), String::new()));
+    }
+    Ok(env)
+}
+
+fn push(root: &Path, unlock: Option<Unlock>) -> Result<()> {
+    if unlock.is_some() && crate::tools::remote(root).is_some() {
+        return Err(Error::msg("passphrase key lokal tidak bisa digunakan untuk push dari server SSH"));
+    }
+    let status = ssh_status(root)?;
+    let has_upstream = info(root)?.upstream;
+    let args: &[&str] = if has_upstream { &["push", "-q"] } else { &["push", "-q", "-u", "origin", "HEAD"] };
+    let env = push_env(&status, unlock.as_ref())?;
+    match git_with_env(root, args, &env) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let text = e.to_string();
+            let auth = ["permission denied (publickey)", "incorrect passphrase", "could not read passphrase", "enter passphrase for key"]
+                .iter()
+                .any(|part| text.to_ascii_lowercase().contains(part));
+            if auth {
+                Err(Error::msg(format!("SSH_AUTH_REQUIRED:{text}")))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Buka passphrase key lokal lalu ulangi push.
+pub fn push_with_unlock(folder: &Path, unlock: Unlock) -> Result<()> {
+    let root = root(folder)?;
+    push(&root, Some(unlock))
 }
 
 pub fn run(folder: &Path, op: Op) -> Result<()> {
@@ -175,13 +355,7 @@ pub fn run(folder: &Path, op: Op) -> Result<()> {
         Op::Create { branch } => branch_name(&branch).and_then(|_| with(&["switch", "-q", "-c", &branch], &[])),
         Op::Fetch => with(&["fetch", "--all", "--prune", "-q"], &[]),
         Op::Pull => with(&["pull", "-q"], &[]),
-        Op::Push => {
-            if info(&root)?.upstream {
-                with(&["push", "-q"], &[])
-            } else {
-                with(&["push", "-q", "-u", "origin", "HEAD"], &[])
-            }
-        }
+        Op::Push => push(&root, None),
         Op::Stash => with(&["stash", "push", "-q", "--include-untracked"], &[]),
         Op::StashPop => with(&["stash", "pop", "-q"], &[]),
     }

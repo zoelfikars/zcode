@@ -84,7 +84,7 @@ impl ChatMessage {
 /// Batas token output per respons (Anthropic mewajibkan nilainya). Cukup besar untuk menulis file panjang sekali jalan.
 const MAX_OUTPUT_TOKENS: u32 = 32_000;
 const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
-const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCall {
@@ -633,7 +633,7 @@ pub async fn stream_chat(
     'outer: loop {
         let chunk = tokio::select! {
             // provider yang berhenti mengirim data jangan sampai membuat giliran menggantung selamanya
-            c = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => c.map_err(|_| Error::msg("stream stalled: no data received for 120 s"))?,
+            c = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => c.map_err(|_| Error::msg("stream stalled: no data received for 300 s"))?,
             _ = cancel.notified() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
         };
         let Some(chunk) = chunk else { break };
