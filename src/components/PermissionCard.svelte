@@ -6,7 +6,7 @@
 
   const req = $derived(store.pending);
   const a = $derived((req && typeof req.args === 'object' ? req.args : {}) as Record<string, any>);
-  const TITLE: Record<string, string> = { edit: 'Edit file', write: 'Write file', bash: 'Run command' };
+  const TITLE: Record<string, string> = { edit: 'Edit file', write: 'Write file', patch: 'Apply patch', bash: 'Run command' };
 </script>
 
 {#if req?.tool === 'ask_user'}
@@ -21,6 +21,8 @@
         <DiffView removed={String(a.old_string ?? '')} added={String(a.new_string ?? '')} max={40} />
       {:else if req.tool === 'write'}
         <DiffView added={String(a.content ?? '')} max={40} />
+      {:else if req.tool === 'patch'}
+        <pre class="cmd">{a.patch ?? ''}</pre>
       {:else if req.tool === 'bash'}
         <pre class="cmd">{a.command ?? ''}</pre>
         <div class="warn">Runs in the project folder with your user permissions — it is not sandboxed.</div>

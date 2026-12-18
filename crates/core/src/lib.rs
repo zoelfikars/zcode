@@ -14,6 +14,7 @@ pub mod gitview;
 pub mod instructions;
 pub mod mcp;
 pub mod paste;
+pub mod patch;
 pub mod provider;
 pub mod retry;
 pub mod rewind;

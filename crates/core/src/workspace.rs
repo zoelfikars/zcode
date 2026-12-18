@@ -209,6 +209,9 @@ impl Terminal {
             None => cmd.cwd(folder),
         }
         cmd.env("TERM", "xterm-256color");
+        if std::env::var_os("APPDIR").is_some() {
+            cmd.env_remove("LD_LIBRARY_PATH"); // lib bawaan AppImage jangan bocor ke proses anak
+        }
 
         let mut child = pair.slave.spawn_command(cmd).map_err(pty_err)?;
         drop(pair.slave);

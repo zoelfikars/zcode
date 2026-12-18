@@ -36,9 +36,11 @@ class Store {
   /** sessionId -> teks jawaban yang sedang di-stream (ada = sesi sedang bekerja) */
   running = $state<Record<string, string>>({});
   /** sessionId -> permintaan izin yang menunggu jawaban */
-  perm = $state<Record<string, PermissionRequest>>({});
+  perm = $state<Record<string, PermissionRequest[]>>({});
   /** sessionId -> info proses ("Compacting…") */
   status = $state<Record<string, string>>({});
+  /** tool call id -> output bash yang sedang mengalir */
+  live = $state.raw<Record<string, string>>({});
   /** folder -> daftar file project (untuk @tag) */
   files = $state.raw<Record<string, string[]>>({}); // raw: daftar bisa puluhan ribu item, jangan dibungkus proxy
   showSkills = $state(false);
@@ -106,6 +108,23 @@ class Store {
     }
   }
 
+  /** Chat biasa: pilih file atau folder lewat dialog, isinya dibaca backend dan masuk sebagai lampiran. */
+  async pickAttachments(directory: boolean) {
+    const id = this.activeId;
+    if (!id) return;
+    try {
+      const picked = await open({ multiple: !directory, directory, title: directory ? 'Attach a folder' : 'Attach files' });
+      const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+      if (!paths.length) return;
+      const items = await api.readAttachments(paths);
+      const list = [...(this.pastedDrafts[id] ?? []), ...items];
+      if (list.length > 10) this.error = 'At most 10 attachments per message';
+      else this.setPasted(id, list);
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   removePasted(index: number) {
     if (this.activeId) this.setPasted(this.activeId, this.pasted.filter((_, i) => i !== index));
   }
@@ -115,7 +134,7 @@ class Store {
     return this.thinking[this.activeId ?? ''] ?? '';
   }
   get pending(): PermissionRequest | null {
-    return this.activeId ? (this.perm[this.activeId] ?? null) : null;
+    return this.activeId ? (this.perm[this.activeId]?.[0] ?? null) : null;
   }
   get statusText(): string {
     return this.activeId ? (this.status[this.activeId] ?? '') : '';
@@ -165,7 +184,7 @@ class Store {
     try {
       this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
       this.maxImages = Number((await api.getSetting('max_images')) ?? 4);
-      this.maxSteps = Number((await api.getSetting('max_steps')) ?? 25);
+      this.maxSteps = Number((await api.getSetting('max_steps')) ?? 0);
       this.tools = await api.listTools();
       await this.reloadProviders();
       await this.reloadSessions();
@@ -467,7 +486,10 @@ class Store {
           this.running[id] = '';
           delete this.thinking[id];
         }
-        if (e.message.role === 'tool') delete this.perm[id];
+        if (e.message.role === 'tool') {
+          delete this.perm[id];
+          this.live = {};
+        }
         delete this.status[id];
         break;
       case 'reasoning':
@@ -479,10 +501,13 @@ class Store {
         this.running[id] = (this.running[id] ?? '') + e.text;
         break;
       case 'permission':
-        this.perm[id] = e.request;
+        this.perm[id] = [...(this.perm[id] ?? []), e.request]; // tool yang berjalan bersamaan bisa minta izin sekaligus
         break;
       case 'status':
         this.status[id] = e.text;
+        break;
+      case 'output':
+        this.live = { ...this.live, [e.id]: (this.live[e.id] ?? '') + e.text };
         break;
       case 'error':
         this.error = e.message;
@@ -504,6 +529,7 @@ class Store {
     delete this.thinking[id];
     delete this.perm[id];
     delete this.status[id];
+    this.live = {};
     try {
       await this.reloadSessions();
       const folder = this.sessions.find((s) => s.id === id)?.folder;
@@ -519,6 +545,20 @@ class Store {
   }
 
   /** Dipanggil tombol kirim / Enter. Sesi project tanpa folder memunculkan alert dulu. */
+  /** Pesan saat agent bekerja: disisipkan di langkah berikutnya, tanpa menghentikan giliran. */
+  async steer() {
+    const a = this.active;
+    const text = this.input.trim();
+    if (!a || !text || !(a.id in this.running) || text.startsWith('/')) return;
+    this.input = '';
+    try {
+      await api.steer(a.id, text);
+    } catch (e) {
+      this.inputs[a.id] ||= text;
+      this.fail(e);
+    }
+  }
+
   async submit() {
     const a = this.active;
     if (!a || (!this.input.trim() && !this.pasted.length) || a.id in this.running || this.checkingSsh) return;
@@ -645,9 +685,10 @@ class Store {
 
   async respond(decision: Decision) {
     const id = this.activeId;
-    const req = id ? this.perm[id] : null;
+    const [req, ...rest] = (id && this.perm[id]) || [];
     if (!id || !req) return;
-    delete this.perm[id];
+    if (rest.length) this.perm[id] = rest;
+    else delete this.perm[id];
     try {
       await api.respondPermission(req.id, decision);
     } catch (e) {

@@ -48,6 +48,7 @@ export type TurnEvent =
   | { type: 'usage'; input: number; output: number }
   | { type: 'permission'; request: PermissionRequest }
   | { type: 'status'; text: string }
+  | { type: 'output'; id: string; text: string }
   | { type: 'done' }
   | { type: 'error'; message: string };
 

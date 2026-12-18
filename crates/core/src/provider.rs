@@ -33,8 +33,13 @@ pub enum Part {
         #[serde(default)]
         is_error: bool,
     },
-    /// Ringkasan hasil kompaksi; menggantikan semua pesan sebelumnya saat dikirim ke model.
-    Summary { text: String },
+    /// Ringkasan hasil kompaksi; menggantikan pesan sebelumnya saat dikirim ke model. `keep_from` = nomor urut pesan
+    /// pertama yang tetap dikirim utuh di sampingnya (percakapan terbaru).
+    Summary {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_from: Option<i64>,
+    },
     /// File yang di-tag user dengan `@path`; isinya ikut dikirim ke model, UI hanya menampilkan namanya.
     File {
         path: String,
@@ -63,8 +68,9 @@ impl ChatMessage {
         for p in &self.parts {
             match p {
                 Part::Text { text } => pieces.push(text.clone()),
-                Part::Summary { text } => pieces.push(format!(
-                    "[Summary of the earlier conversation; the context was compacted]\n\n{text}"
+                Part::Summary { text, keep_from } => pieces.push(format!(
+                    "[Summary of the earlier conversation; the context was compacted{}]\n\n{text}",
+                    if keep_from.is_some() { "; the most recent messages follow unchanged" } else { "" }
                 )),
                 Part::File { path, content, .. } => pieces.push(format!("<file path=\"{path}\">\n{content}\n</file>")),
                 Part::Image { name, .. } => pieces.push(format!("[image: {name}]")),
@@ -74,6 +80,11 @@ impl ChatMessage {
         pieces.join("\n\n")
     }
 }
+
+/// Batas token output per respons (Anthropic mewajibkan nilainya). Cukup besar untuk menulis file panjang sekali jalan.
+const MAX_OUTPUT_TOKENS: u32 = 32_000;
+const HEADERS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolCall {
@@ -87,12 +98,16 @@ pub enum Event {
     Delta(String),
     Reasoning(String),
     Usage { input: u32, output: u32 },
+    /// Satu tool call sudah lengkap (sebelum stream selesai), supaya pekerjaan yang aman bisa langsung dimulai.
+    Call(ToolCall),
 }
 
 #[derive(Debug, Default)]
 pub struct StreamResult {
     pub calls: Vec<ToolCall>,
     pub cancelled: bool,
+    /// Respons berhenti karena batas token output, jadi isinya (termasuk tool call) bisa terpotong.
+    pub truncated: bool,
 }
 
 fn auth(kind: Kind, req: RequestBuilder, key: &str) -> RequestBuilder {
@@ -173,6 +188,9 @@ pub struct SseParser {
     anthropic_input: u32,
     partials: Vec<Partial>,
     think: ThinkTags,
+    truncated: bool,
+    /// index tool call yang sudah dilaporkan lewat `Event::Call`
+    emitted: Vec<u64>,
 }
 
 /// Sebagian server (mis. model Qwen) menaruh penalaran di dalam `content` sebagai `<think>…</think>`.
@@ -245,7 +263,7 @@ impl ThinkTags {
 
 impl SseParser {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, anthropic_input: 0, partials: vec![], think: ThinkTags::default() }
+        Self { kind, anthropic_input: 0, partials: vec![], think: ThinkTags::default(), truncated: false, emitted: vec![] }
     }
 
     fn slot(&mut self, index: u64) -> &mut Partial {
@@ -277,6 +295,11 @@ impl SseParser {
                 if let Some(t) = reasoning.filter(|t| !t.is_empty()) {
                     out.push(Event::Reasoning(t.to_string()));
                 }
+                match v.pointer("/choices/0/finish_reason").and_then(Value::as_str) {
+                    Some("length") => self.truncated = true,
+                    Some(_) => self.emit_before(u64::MAX, &mut out),
+                    None => {}
+                }
                 if let Some(t) = v.pointer("/choices/0/delta/content").and_then(Value::as_str) {
                     if !t.is_empty() {
                         self.think.push(t, &mut out);
@@ -285,6 +308,7 @@ impl SseParser {
                 if let Some(tcs) = v.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array) {
                     for (pos, tc) in tcs.iter().enumerate() {
                         let index = tc.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
+                        self.emit_before(index, &mut out); // index baru dimulai: yang sebelumnya sudah lengkap
                         let slot = self.slot(index);
                         if let Some(id) = tc.get("id").and_then(Value::as_str) {
                             if slot.id.is_empty() {
@@ -305,6 +329,8 @@ impl SseParser {
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                     let i = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
                     let o = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+                    // token reasoning tidak dikirim balik ke model, jadi bukan bagian dari context berikutnya
+                    let o = o.saturating_sub(u.pointer("/completion_tokens_details/reasoning_tokens").and_then(Value::as_u64).unwrap_or(0) as u32);
                     if i > 0 || o > 0 {
                         out.push(Event::Usage { input: i, output: o });
                     }
@@ -337,7 +363,12 @@ impl SseParser {
                         self.slot(index).args.push_str(j);
                     }
                 }
+                Some("content_block_stop") => {
+                    let index = v.get("index").and_then(Value::as_u64).unwrap_or(0);
+                    self.emit_before(index + 1, &mut out);
+                }
                 Some("message_delta") => {
+                    self.truncated |= v.pointer("/delta/stop_reason").and_then(Value::as_str) == Some("max_tokens");
                     let o = v.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
                     out.push(Event::Usage { input: self.anthropic_input, output: o });
                 }
@@ -362,16 +393,28 @@ impl SseParser {
         ps.into_iter()
             .filter(|p| !p.name.is_empty())
             .enumerate()
-            .map(|(n, p)| ToolCall {
-                id: if p.id.is_empty() { format!("call_{n}") } else { p.id },
-                name: p.name,
-                args: if p.args.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(&p.args).unwrap_or(Value::String(p.args))
-                },
-            })
+            .map(|(n, p)| Self::call(n, p))
             .collect()
+    }
+
+    fn call(n: usize, p: Partial) -> ToolCall {
+        ToolCall {
+            id: if p.id.is_empty() { format!("call_{n}") } else { p.id },
+            name: p.name,
+            args: if p.args.trim().is_empty() { json!({}) } else { serde_json::from_str(&p.args).unwrap_or(Value::String(p.args)) },
+        }
+    }
+
+    /// Laporkan tool call yang indexnya di bawah `upto` dan belum dilaporkan (`u64::MAX` = semuanya).
+    pub fn emit_before(&mut self, upto: u64, out: &mut Vec<Event>) {
+        let mut named: Vec<&Partial> = self.partials.iter().filter(|p| !p.name.is_empty()).collect();
+        named.sort_by_key(|p| p.index);
+        let fresh: Vec<(usize, u64)> = named.iter().enumerate().filter(|(_, p)| p.index < upto && !self.emitted.contains(&p.index)).map(|(n, p)| (n, p.index)).collect();
+        for (n, index) in fresh {
+            let p = self.partials.iter().find(|p| p.index == index).expect("slot");
+            out.push(Event::Call(Self::call(n, Partial { index, id: p.id.clone(), name: p.name.clone(), args: p.args.clone() })));
+            self.emitted.push(index);
+        }
     }
 }
 
@@ -514,6 +557,26 @@ fn tools_json(kind: Kind, tools: &[ToolDef]) -> Vec<Value> {
         .collect()
 }
 
+/// Titik cache untuk Anthropic: tool terakhir, system prompt, dan ujung percakapan. Awalan yang sama dipakai ulang
+/// di tiap langkah tool, jadi request berikutnya jauh lebih cepat dan murah.
+fn cache_breakpoints(body: &mut Value) {
+    let mark = json!({"type": "ephemeral"});
+    if let Some(t) = body["tools"].as_array_mut().and_then(|t| t.last_mut()) {
+        t["cache_control"] = mark.clone();
+    }
+    if let Some(s) = body["system"].as_str().filter(|s| !s.is_empty()).map(str::to_string) {
+        body["system"] = json!([{"type": "text", "text": s, "cache_control": mark}]);
+    }
+    if let Some(last) = body["messages"].as_array_mut().and_then(|m| m.last_mut()) {
+        if let Some(s) = last["content"].as_str().map(str::to_string) {
+            last["content"] = json!([{"type": "text", "text": s}]);
+        }
+        if let Some(block) = last["content"].as_array_mut().and_then(|c| c.last_mut()) {
+            block["cache_control"] = mark;
+        }
+    }
+}
+
 /// Streaming chat. Berhenti normal (`cancelled = true`) kalau `cancel` di-notify.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_chat(
@@ -543,7 +606,7 @@ pub async fn stream_chat(
             format!("{base}/v1/messages"),
             json!({
                 "model": model,
-                "max_tokens": 8192,
+                "max_tokens": MAX_OUTPUT_TOKENS,
                 "stream": true,
                 "system": system,
                 "messages": anthropic_messages(messages),
@@ -554,10 +617,14 @@ pub async fn stream_chat(
         body["tools"] = json!(tools_json(kind, tools));
     }
 
+    if kind == Kind::Anthropic {
+        cache_breakpoints(&mut body);
+    }
+
     let send = auth(kind, client.post(url), key).json(&body).send();
     let resp = tokio::select! {
-        r = send => check(r?).await?,
-        _ = cancel.notified() => return Ok(StreamResult { calls: vec![], cancelled: true }),
+        r = tokio::time::timeout(HEADERS_TIMEOUT, send) => check(r.map_err(|_| Error::msg("stream stalled: no response from the server"))??).await?,
+        _ = cancel.notified() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
     };
 
     let mut stream = resp.bytes_stream();
@@ -565,8 +632,9 @@ pub async fn stream_chat(
     let mut parser = SseParser::new(kind);
     'outer: loop {
         let chunk = tokio::select! {
-            c = stream.next() => c,
-            _ = cancel.notified() => return Ok(StreamResult { calls: vec![], cancelled: true }),
+            // provider yang berhenti mengirim data jangan sampai membuat giliran menggantung selamanya
+            c = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => c.map_err(|_| Error::msg("stream stalled: no data received for 120 s"))?,
+            _ = cancel.notified() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
         };
         let Some(chunk) = chunk else { break };
         buf.extend_from_slice(&chunk?);
@@ -586,12 +654,61 @@ pub async fn stream_chat(
     for ev in parser.flush() {
         on(ev);
     }
-    Ok(StreamResult { calls: parser.finish(), cancelled: false })
+    let mut rest = vec![];
+    if !parser.truncated {
+        parser.emit_before(u64::MAX, &mut rest);
+    }
+    rest.into_iter().for_each(&mut *on);
+    Ok(StreamResult { truncated: parser.truncated, calls: parser.finish(), cancelled: false })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_cache_breakpoints_for_anthropic() {
+        let mut b = json!({"system": "sys", "tools": [{"name": "a"}, {"name": "b"}],
+            "messages": [{"role": "user", "content": "hi"}, {"role": "user", "content": "yo"}]});
+        cache_breakpoints(&mut b);
+        assert!(b["tools"][0].get("cache_control").is_none() && b["tools"][1]["cache_control"]["type"] == "ephemeral");
+        assert_eq!(b["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(b["messages"][1]["content"][0]["text"], "yo");
+        assert_eq!(b["messages"][1]["content"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(b["messages"][0]["content"], "hi");
+    }
+
+    #[test]
+    fn reports_each_tool_call_as_soon_as_it_is_complete() {
+        let calls = |evs: Vec<Event>| evs.into_iter().filter_map(|e| if let Event::Call(c) = e { Some(c.name) } else { None }).collect::<Vec<_>>();
+        let mut o = SseParser::new(Kind::OpenAi);
+        let a = o.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"path\":\"x\"}"}}]}}]}"#).unwrap();
+        assert!(calls(a).is_empty(), "belum ada yang lengkap");
+        let b = o.feed(r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"grep","arguments":"{}"}}]}}]}"#).unwrap();
+        assert_eq!(calls(b), ["read"]);
+        let c = o.feed(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#).unwrap();
+        assert_eq!(calls(c), ["grep"]);
+        assert_eq!(o.finish().len(), 2);
+
+        let mut a = SseParser::new(Kind::Anthropic);
+        a.feed(r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t","name":"glob"}}"#).unwrap();
+        a.feed(r#"{"type":"content_block_delta","index":1,"delta":{"partial_json":"{}"}}"#).unwrap();
+        assert_eq!(calls(a.feed(r#"{"type":"content_block_stop","index":1}"#).unwrap()), ["glob"]);
+        let mut rest = vec![];
+        a.emit_before(u64::MAX, &mut rest);
+        assert!(rest.is_empty(), "tidak dilaporkan dua kali");
+    }
+
+    #[test]
+    fn detects_output_limit_cut() {
+        let mut o = SseParser::new(Kind::OpenAi);
+        o.feed(r#"{"choices":[{"delta":{"content":"a"},"finish_reason":"length"}]}"#).unwrap();
+        let mut a = SseParser::new(Kind::Anthropic);
+        a.feed(r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}}"#).unwrap();
+        let mut ok = SseParser::new(Kind::Anthropic);
+        ok.feed(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":9}}"#).unwrap();
+        assert!(o.truncated && a.truncated && !ok.truncated);
+    }
 
     #[test]
     fn parses_openai_models_with_and_without_window() {

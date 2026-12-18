@@ -1,0 +1,31 @@
+pkgname=zcode
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='AI coding agent'
+arch=(x86_64)
+license=(custom)
+depends=(webkit2gtk-4.1 gtk3 libayatana-appindicator)
+makedepends=(rust nodejs pnpm)
+options=(!debug !lto)
+
+build() {
+  cd "$startdir/../.."
+  pnpm install --frozen-lockfile
+  pnpm tauri build --no-bundle
+}
+
+package() {
+  cd "$startdir/../.."
+  install -Dm755 "${CARGO_TARGET_DIR:-target}/release/zcode" "$pkgdir/usr/bin/zcode"
+  install -Dm644 src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/zcode.png"
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/zcode.desktop" <<D
+[Desktop Entry]
+Name=zcode
+Comment=$pkgdesc
+Exec=zcode
+Icon=zcode
+Type=Application
+Categories=Development;
+Terminal=false
+D
+}

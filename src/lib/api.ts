@@ -26,6 +26,7 @@ export const api = {
   sshDirs: (host: string, path: string) => invoke<string[]>('ssh_dirs', { host, path }),
   sshNeedsPassword: (folder: string) => invoke<boolean>('ssh_needs_password', { folder }),
   sshDisconnect: (host: string) => invoke<void>('ssh_disconnect', { host }),
+  readAttachments: (paths: string[]) => invoke<Pasted[]>('read_attachments', { paths }),
   listProjectFiles: (folder: string) => invoke<string[]>('list_project_files', { folder }),
   listDir: (folder: string, path: string) => invoke<DirEntry[]>('list_dir', { folder, path }),
   readFile: (folder: string, path: string) => invoke<string>('read_file', { folder, path }),
@@ -81,6 +82,7 @@ export const api = {
   sendMessage: (sessionId: string, text: string, attachments: string[], pasted: Pasted[], on: (e: TurnEvent) => void) =>
     stream('send_message', { sessionId, text, attachments, pasted }, on),
   compact: (sessionId: string, on: (e: TurnEvent) => void) => stream('compact_session', { sessionId }, on),
+  steer: (sessionId: string, text: string) => invoke<void>('steer_message', { sessionId, text }),
   stop: (sessionId: string) => invoke<void>('stop_generation', { sessionId }),
   respondPermission: (requestId: string, decision: Decision) =>
     invoke<void>('respond_permission', { requestId, decision }),

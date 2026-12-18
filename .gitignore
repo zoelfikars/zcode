@@ -5,4 +5,6 @@ src-tauri/gen
 *.db
 *.db-wal
 *.db-shm
+/.*packaging/arch/pkg
+packaging/arch/src
 /.*

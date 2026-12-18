@@ -5,7 +5,9 @@ use crate::chat::TurnEvent;
 use crate::context::estimate_tokens;
 use crate::db::Core;
 use crate::error::{Error, Result};
-use crate::provider::{ChatMessage, Part};
+use crate::chat::{message_tokens, Conn};
+use crate::provider::{self, ChatMessage, Event, Part};
+use std::sync::{Arc, Mutex};
 use crate::retry::{self, Failure, Request};
 use tokio::sync::Notify;
 
@@ -17,6 +19,25 @@ Cover: the user's goals and constraints; decisions made and why; files read, cre
 state; commands run and their outcomes; open problems, errors and next steps; the user's preferences. \
 If the user's latest request is unfinished, restate it explicitly. Use concise Markdown with short bullet points. \
 Output only the summary.";
+
+/// Percakapan terbaru (token) yang dikirim utuh di samping ringkasan.
+const KEEP_TOKENS: u32 = 15_000;
+/// Ringkasan background mulai sebanyak ini (token) sebelum batas kompaksi, atau setengah jarak ke batas kalau lebih dekat.
+const PRECOMPUTE_LEAD: u32 = 60_000;
+/// Ekor percakapan sejak titik ringkasan background yang masih diterima, sebagai bagian dari batas kompaksi.
+const TAIL_SHARE: f64 = 0.4;
+/// Setelah sekian kali gagal, tidak ada ringkasan background baru sampai kompaksi berikutnya.
+const MAX_BG_FAILURES: u32 = 2;
+
+/// Ringkasan yang dibuat di background selagi percakapan jalan terus, ditahan sampai kompaksi dibutuhkan.
+/// Isinya merangkum semua pesan sebelum `anchor`; pesan sejak `anchor` dikirim utuh di sampingnya.
+pub(crate) struct Precomputed {
+    anchor: i64,
+    model: String,
+    slot: Arc<Mutex<Option<std::result::Result<String, String>>>>,
+    abort: tokio::task::AbortHandle,
+    failures: u32,
+}
 
 const TOOL_RESULT_CAP: usize = 1500;
 const ARGS_CAP: usize = 400;
@@ -136,18 +157,49 @@ Reply with the message only: a subject line under 72 characters, then an optiona
     ) -> Result<bool> {
         let session = self.get_session(session_id)?;
         let c = self.conn_info(&session)?;
-        let history = self.history(session_id, true)?;
-        if history.len() < 2 {
+        let rows = self.history_rows(session_id)?;
+        if rows.len() < 2 {
             return Err(Error::msg("belum ada yang perlu dikompaksi"));
         }
         let window = self.window_for(&c.provider_id, &c.model);
+        let held = self.precomputed.lock().expect("precomputed mutex").remove(session_id);
+        let (summary, keep_from) = match self.use_precomputed(held, &c, &rows, window, cancel).await {
+            Some(Ok(done)) => done,
+            Some(Err(())) => return Ok(false), // dibatalkan saat menunggu ringkasan background
+            None => {
+                // Percakapan terbaru tetap utuh; sisanya dirangkum.
+                let at = split_keep(&rows, KEEP_TOKENS);
+                let covered: Vec<ChatMessage> = rows[..at.unwrap_or(rows.len())].iter().map(|(_, m)| m.clone()).collect();
+                let Some(text) = self.summarize(&c, &covered, window, cancel, emit).await? else { return Ok(false) };
+                (text, at.map(|i| rows[i].0))
+            }
+        };
+        let mut parts = vec![Part::Summary { text: summary, keep_from }];
+        if resume && keep_from.is_none() {
+            // Tampilan hanya melihat ringkasan; model butuh ajakan untuk meneruskan pekerjaan.
+            parts.push(Part::Text { text: "Continue the unfinished task from where you left off.".into() });
+        }
+        self.save(session_id, "user", &parts, emit)?;
+        // Usage lama sudah tidak berlaku; bar context kembali ke estimasi sampai respons berikutnya.
+        self.conn().execute("UPDATE sessions SET last_input=0, last_output=0 WHERE id=?1", [session_id])?;
+        Ok(true)
+    }
+
+    /// Minta model merangkum `covered`. `None` kalau dibatalkan.
+    async fn summarize(
+        &self,
+        c: &Conn,
+        covered: &[ChatMessage],
+        window: u32,
+        cancel: &Notify,
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+    ) -> Result<Option<String>> {
         let mut budget = ((window as f64) * 0.7) as u32;
         // Kalau window ternyata lebih kecil dari perkiraan, permintaan ringkasan pun bisa ditolak:
         // perkecil transkripnya lalu coba lagi.
         let mut shrunk = 0;
         let (res, summary) = loop {
-            let body = transcript(&history, budget);
-            let prompt = [ChatMessage::text("user", &format!("{SUMMARY_PROMPT}\n\n<conversation>\n{body}\n</conversation>"))];
+            let prompt = [ChatMessage::text("user", &summary_prompt(covered, budget))];
             let request = Request {
                 kind: c.kind,
                 base: &c.base,
@@ -168,28 +220,151 @@ Reply with the message only: a subject line under 72 characters, then an optiona
             }
         };
         if res.cancelled {
-            return Ok(false);
+            return Ok(None);
         }
         let summary = summary.trim().to_string();
         if summary.is_empty() {
             return Err(Error::msg("model tidak menghasilkan ringkasan"));
         }
-        let mut parts = vec![Part::Summary { text: summary }];
-        if resume {
-            // Tampilan hanya melihat ringkasan; model butuh ajakan untuk meneruskan pekerjaan.
-            parts.push(Part::Text { text: "Continue the unfinished task from where you left off.".into() });
-        }
-        self.save(session_id, "user", &parts, emit)?;
-        // Usage lama sudah tidak berlaku; bar context kembali ke estimasi sampai respons berikutnya.
-        self.conn().execute("UPDATE sessions SET last_input=0, last_output=0 WHERE id=?1", [session_id])?;
-        Ok(true)
+        Ok(Some(summary))
     }
+
+    /// Pakai ringkasan background kalau masih cocok dengan percakapan: titiknya masih ada, modelnya sama, dan
+    /// ekornya tidak terlalu panjang. Menunggu kalau masih ditulis. `None` = tidak terpakai (kompaksi biasa),
+    /// `Some(Err)` = dibatalkan user selagi menunggu.
+    async fn use_precomputed(
+        &self,
+        held: Option<Precomputed>,
+        c: &Conn,
+        rows: &[(i64, ChatMessage)],
+        window: u32,
+        cancel: &Notify,
+    ) -> Option<std::result::Result<(String, Option<i64>), ()>> {
+        let held = held?;
+        let at = rows.iter().position(|(seq, _)| *seq == held.anchor);
+        let tail_limit = ((window as f64) * 0.85 * TAIL_SHARE) as u32;
+        let usable = at.is_some_and(|i| i > 0 && tail_tokens(&rows[i..]) <= tail_limit) && held.model == format!("{}/{}", c.provider_id, c.model);
+        if !usable {
+            held.abort.abort();
+            return None;
+        }
+        let wait = async {
+            loop {
+                if let Some(r) = held.slot.lock().expect("slot mutex").clone() {
+                    return r;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            r = wait => r.ok().map(|text| Ok((text, Some(held.anchor)))),
+            _ = cancel.notified() => {
+                held.abort.abort();
+                Some(Err(()))
+            }
+        }
+    }
+
+    /// Mulai merangkum di background begitu context mendekati batas kompaksi, selagi percakapan jalan terus.
+    /// Tidak pernah menunggu; hasilnya dipakai `compact_with` kalau kompaksi memang dibutuhkan.
+    pub(crate) fn precompute(&self, session_id: &str, c: &Conn, window: u32, limit: u32, used: u32) {
+        if used < limit.saturating_sub(PRECOMPUTE_LEAD.min(limit / 2)) {
+            return;
+        }
+        let Ok(rows) = self.history_rows(session_id) else { return };
+        let Some(ai) = rows.iter().rposition(|(_, m)| m.role == "assistant").filter(|i| *i > 0) else { return };
+        let (anchor, model) = (rows[ai].0, format!("{}/{}", c.provider_id, c.model));
+        let tail_limit = ((window as f64) * 0.85 * TAIL_SHARE) as u32;
+        let mut map = self.precomputed.lock().expect("precomputed mutex");
+        let mut failures = 0;
+        if let Some(mut held) = map.remove(session_id) {
+            let failed = matches!(*held.slot.lock().expect("slot mutex"), Some(Err(_)));
+            failures = held.failures + failed as u32;
+            let at = rows.iter().position(|(seq, _)| *seq == held.anchor);
+            if at.is_some_and(|i| tail_tokens(&rows[i..]) <= tail_limit) && held.model == model && !failed {
+                map.insert(session_id.into(), held);
+                return;
+            }
+            held.abort.abort();
+            // Merangkum sampai titik yang sama lagi akan mengulang permintaan yang sama.
+            if at.is_some() && (held.anchor == anchor || failures >= MAX_BG_FAILURES) {
+                held.failures = failures;
+                map.insert(session_id.into(), held);
+                return;
+            }
+        }
+        let covered: Vec<ChatMessage> = rows[..ai].iter().map(|(_, m)| m.clone()).collect();
+        let slot: Arc<Mutex<Option<std::result::Result<String, String>>>> = Default::default();
+        let (http, conn, done) = (self.http.clone(), c.clone(), slot.clone());
+        let task = tokio::spawn(async move {
+            let prompt = [ChatMessage::text("user", &summary_prompt(&covered, ((window as f64) * 0.7) as u32))];
+            let mut text = String::new();
+            let r = provider::stream_chat(&http, conn.kind, &conn.base, &conn.key, &conn.model, SUMMARY_SYSTEM, &prompt, &[], &Notify::new(), &mut |ev| {
+                if let Event::Delta(t) = ev {
+                    text.push_str(&t);
+                }
+            })
+            .await;
+            *done.lock().expect("slot mutex") = Some(match r {
+                Ok(_) if !text.trim().is_empty() => Ok(text.trim().to_string()),
+                Ok(_) => Err("model tidak menghasilkan ringkasan".to_string()),
+                Err(e) => Err(e.to_string()),
+            });
+        });
+        map.insert(session_id.into(), Precomputed { anchor, model, slot, abort: task.abort_handle(), failures });
+    }
+}
+
+fn summary_prompt(covered: &[ChatMessage], budget: u32) -> String {
+    format!("{SUMMARY_PROMPT}\n\n<conversation>\n{}\n</conversation>", transcript(covered, budget))
+}
+
+fn tail_tokens(rows: &[(i64, ChatMessage)]) -> u32 {
+    rows.iter().map(|(_, m)| message_tokens(m)).sum()
+}
+
+/// Indeks pesan pertama yang dipertahankan utuh: awal pertukaran (pesan user) paling awal yang beserta semua
+/// sesudahnya masih muat dalam `keep` token. `None` kalau pertukaran terbaru saja sudah lebih besar dari itu.
+fn split_keep(rows: &[(i64, ChatMessage)], keep: u32) -> Option<usize> {
+    let starts_exchange = |m: &ChatMessage| {
+        m.role == "user" && m.parts.iter().any(|p| matches!(p, Part::Text { .. } | Part::File { .. } | Part::Image { .. }))
+    };
+    let (mut sum, mut at) = (0, None);
+    for (i, (_, m)) in rows.iter().enumerate().rev() {
+        sum += message_tokens(m);
+        if sum > keep {
+            break;
+        }
+        if i > 0 && starts_exchange(m) {
+            at = Some(i);
+        }
+    }
+    at
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn msg(role: &str, text: &str) -> ChatMessage {
+        ChatMessage::text(role, text)
+    }
+
+    #[test]
+    fn split_keeps_the_newest_exchanges_that_fit() {
+        let big = "x".repeat(40_000); // sekitar 10k token
+        let rows: Vec<(i64, ChatMessage)> = vec![
+            (1, msg("user", "lama")),
+            (2, msg("assistant", &big)),
+            (3, msg("user", "baru")),
+            (4, msg("assistant", "jawab")),
+        ];
+        assert_eq!(split_keep(&rows, 15_000), Some(2), "dua pertukaran terbaru muat; yang paling tua dirangkum");
+        assert_eq!(split_keep(&rows, 10), None, "pertukaran terbaru saja sudah lebih besar dari batas");
+        let one: Vec<(i64, ChatMessage)> = vec![(1, msg("user", "a")), (2, msg("assistant", "b"))];
+        assert_eq!(split_keep(&one, 15_000), None, "tidak ada yang tersisa untuk dirangkum");
+    }
 
     #[test]
     fn transcript_clips_results_and_drops_oldest_when_over_budget() {

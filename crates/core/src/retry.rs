@@ -3,7 +3,7 @@
 
 use crate::chat::TurnEvent;
 use crate::error::{Error, Result};
-use crate::provider::{self, ChatMessage, Event, StreamResult};
+use crate::provider::{self, ChatMessage, Event, StreamResult, ToolCall};
 use crate::tools::ToolDef;
 use crate::types::Kind;
 use crate::Core;
@@ -11,8 +11,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Notify;
 
-const MAX_RETRIES: u32 = 4;
-const MAX_WAIT: Duration = Duration::from_secs(60);
+const MAX_RETRIES: u32 = 10;
+/// Jeda antar percobaan berlipat dua dari jeda dasar sampai batas ini.
+const MAX_GAP: Duration = Duration::from_secs(10);
+/// Batas permintaan tunggu dari server (`retry-after`), supaya header yang aneh tidak menahan giliran berjam-jam.
+const MAX_ASKED: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Failure {
@@ -43,7 +46,7 @@ pub(crate) fn classify(e: &Error) -> Failure {
             Failure::Transient(None)
         }
         // error yang dikirim di dalam stream (mis. lewat router)
-        Error::Msg(_) if ["rate limit", "overloaded", "temporarily unavailable"].iter().any(|m| text.contains(m)) => {
+        Error::Msg(_) if ["rate limit", "overloaded", "temporarily unavailable", "stream stalled"].iter().any(|m| text.contains(m)) => {
             Failure::Transient(None)
         }
         _ => Failure::Fatal,
@@ -83,6 +86,18 @@ impl Core {
         live: bool,
         emit: &mut (impl FnMut(TurnEvent) + Send),
     ) -> Attempt {
+        self.stream_retry_with(req, cancel, live, emit, &mut |_| {}).await
+    }
+
+    /// Seperti `stream_retry`; `on_call` dipanggil begitu satu tool call lengkap, sebelum stream selesai.
+    pub(crate) async fn stream_retry_with(
+        &self,
+        req: &Request<'_>,
+        cancel: &Notify,
+        live: bool,
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+        on_call: &mut (dyn FnMut(&ToolCall) + Send),
+    ) -> Attempt {
         let mut tries = 0;
         loop {
             let mut answer = String::new();
@@ -103,6 +118,7 @@ impl Core {
                             emit(TurnEvent::Reasoning { text: t });
                         }
                     }
+                    Event::Call(c) => on_call(&c),
                     Event::Usage { input, output } => {
                         usage = Some((input, output));
                         if live {
@@ -117,7 +133,8 @@ impl Core {
                 Err(e) if answer.is_empty() && reasoning.is_empty() && tries < MAX_RETRIES => match classify(e) {
                     Failure::Transient(asked) => {
                         let base = Duration::from_millis(self.retry_base_ms.load(Ordering::Relaxed));
-                        Some((asked.unwrap_or(base * 2u32.pow(tries)).min(MAX_WAIT), e.to_string()))
+                        let gap = (base * 2u32.pow(tries)).min(MAX_GAP);
+                        Some((asked.map_or(gap, |a| a.max(gap)).min(MAX_ASKED), e.to_string()))
                     }
                     _ => None,
                 },
@@ -132,7 +149,7 @@ impl Core {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = cancel.notified() => {
-                    return Attempt { result: Ok(StreamResult { calls: vec![], cancelled: true }), answer, reasoning, usage };
+                    return Attempt { result: Ok(StreamResult { cancelled: true, ..Default::default() }), answer, reasoning, usage };
                 }
             }
         }

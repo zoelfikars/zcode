@@ -23,7 +23,12 @@ use tokio::sync::{oneshot, Notify};
 /// Batas putaran model↔tool dalam satu giliran, supaya loop tidak liar.
 /// Kompaksi otomatis dijalankan sebelum giliran baru kalau context sudah segini penuh.
 const MAX_TURN_COMPACTIONS: u32 = 3;
+const MAX_CONTINUATIONS: u32 = 2;
+const LAST_STEP_PROMPT: &str = "This is your last step: tools are disabled. Do not call any tool. Answer with a summary of what you did, what is left, and what the user should do next.";
+const CONTINUE_AFTER_CUT: &str = "Your previous response was cut off by the output token limit. Continue exactly where you stopped. If you were writing a large file, write it in smaller pieces (create it first, then add the rest with edits).";
 pub const AUTO_COMPACT_RATIO: f64 = 0.85;
+/// Ruang yang disisakan di window untuk jawaban model berikutnya.
+const OUTPUT_RESERVE: u32 = 8000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,6 +65,8 @@ pub enum TurnEvent {
     Permission { request: PermissionRequest },
     /// Info proses singkat untuk ditampilkan, mis. "Compacting…".
     Status { text: String },
+    /// Potongan output tool bash yang sedang berjalan (`id` = id tool call).
+    Output { id: String, text: String },
     Done,
     Error { message: String },
 }
@@ -68,18 +75,20 @@ const BASE_PROMPT: &str = "You are zcode, a helpful AI assistant for software pr
 Answer concisely and use Markdown for formatting. Follow the project instructions below when present.";
 
 const TOOLS_PROMPT: &str = "You can work on the project with these tools: read, glob, grep (read-only) and \
-edit, write, bash (they change things and may require the user's permission). Paths are relative to the working directory. \
+edit, patch, write, bash (they change things and may require the user's permission), and wait. Paths are relative to the working directory. \
 Prefer grep/glob to find things instead of guessing paths, and read a file before editing it. \
-Prefer edit over rewriting a whole file with write. If the user denies an action, do not retry it; \
-explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive. For work with several steps, keep a short checklist with update_plan.";
+Prefer edit (or patch for several changes at once) over rewriting a whole file with write. If the user denies an action, do not retry it; \
+explain what you wanted to do and ask how to proceed. Keep shell commands non-interactive. \
+Run independent tool calls in parallel by sending them in one response; they run at the same time, so they cannot depend on each other. \
+Prefer the dedicated tools (read, glob, grep, edit) over bash, and do not chain shell commands with echo separators. For work with several steps, keep a short checklist with update_plan.";
 
 const CHAT_PROMPT: &str = "You are zcode, a helpful AI assistant. Answer concisely and use Markdown for formatting.";
 const CHAT_WEB_PROMPT: &str = " You can search and read the web with web_search and web_fetch; use them for recent or \
-uncertain facts and cite the URLs you used.";
+uncertain facts and cite the URLs you used. Run independent searches in parallel.";
 
 /// Ditambahkan ke system prompt saat mode "plan": riset & rencanakan saja, jangan ubah apa pun.
 const PLAN_PROMPT: &str = "\nPlan mode is active: you are in research and planning mode, NOT in execution mode. \
-Do NOT modify anything: edit, write and bash are blocked (only read, glob and grep work). \
+Do NOT modify anything: edit, patch, write and bash are blocked (only read, glob and grep work). \
 Explore the project, think through the problem step by step, then present a clear step-by-step plan with the \
 files and changes involved. End by asking the user to review the plan and switch out of plan mode when they \
 want you to execute it.";
@@ -148,7 +157,7 @@ pub(crate) fn message_tokens(m: &ChatMessage) -> u32 {
         .parts
         .iter()
         .map(|p| match p {
-            Part::Text { text } | Part::Summary { text } => estimate_tokens(text),
+            Part::Text { text } | Part::Summary { text, .. } => estimate_tokens(text),
             Part::File { path, content, .. } => estimate_tokens(path) + estimate_tokens(content),
             Part::Image { .. } => 1500, // perkiraan kasar; angka pastinya datang dari usage provider
             Part::ToolCall { name, args, .. } => estimate_tokens(name) + estimate_tokens(&args.to_string()),
@@ -166,12 +175,39 @@ fn defs_tokens(defs: impl IntoIterator<Item = tools::ToolDef>) -> u32 {
     defs.into_iter().map(|t| estimate_tokens(&t.name) + estimate_tokens(&t.description) + estimate_tokens(&t.schema.to_string())).sum()
 }
 
+#[derive(Clone)]
 pub(crate) struct Conn {
     pub kind: Kind,
     pub base: String,
     pub key: String,
     pub model: String,
     pub provider_id: String,
+}
+
+/// Emit yang dipakai bersama oleh stream dan semua tool yang berjalan bersamaan.
+type Emitter<'a> = std::sync::Mutex<&'a mut (dyn FnMut(TurnEvent) + Send)>;
+
+/// Bahan yang dibutuhkan satu panggilan tool, dipinjam dari langkah yang sedang berjalan.
+struct Cx<'a> {
+    session_id: &'a str,
+    folder: &'a Path,
+    tools_on: bool,
+    web_on: bool,
+    last: bool,
+    window: u32,
+    c: &'a Conn,
+    skills: &'a [skills::Skill],
+    mcp: &'a crate::mcp::Toolbox,
+    cancel: &'a Notify,
+    /// true begitu user menghentikan giliran atau menolak izin: panggilan yang belum mulai dibatalkan
+    stop: &'a std::sync::atomic::AtomicBool,
+    em: &'a Emitter<'a>,
+}
+
+struct Out {
+    content: String,
+    is_error: bool,
+    images: Vec<Part>,
 }
 
 pub(crate) async fn exec_tool(folder: &Path, c: &ToolCall, cancel: &Notify) -> (String, bool, bool) {
@@ -192,6 +228,171 @@ pub(crate) async fn exec_tool(folder: &Path, c: &ToolCall, cancel: &Notify) -> (
 }
 
 impl Core {
+    /// Panggilan baca yang aman dijalankan selagi model masih menulis (tanpa izin, tanpa efek samping).
+    fn reads_early(t: &ToolCall, tools_on: bool, web_on: bool) -> bool {
+        let local = tools_on && matches!(t.name.as_str(), "read" | "glob" | "grep");
+        let web = web_on && web::handles(&t.name) && !web::needs_permission(&t.name, &t.args);
+        t.args.is_object() && (local || web)
+    }
+
+    /// Satu panggilan tool sebagai future yang bisa dijalankan bersama yang lain.
+    fn start<'a>(&'a self, cx: &'a Cx<'a>, call: ToolCall) -> impl std::future::Future<Output = (String, Out)> + 'a {
+        async move {
+            let mut emit = |ev: TurnEvent| (cx.em.lock().expect("emit mutex"))(ev);
+            let mut images = vec![];
+            let (content, is_error) = match self.exec_call(cx, &call, &mut images, &mut emit).await {
+                Ok(r) => r,
+                Err(e) => (format!("Error: {e}"), true),
+            };
+            if !is_error {
+                images.extend(tools::image_of(cx.folder, &call.name, &call.args));
+            }
+            (call.id, Out { content, is_error, images })
+        }
+    }
+
+    /// Kunci per file untuk tool yang mengubah file, supaya dua perubahan ke file yang sama tidak saling menimpa.
+    async fn lock_files(&self, folder: &Path, call: &ToolCall) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut keys: Vec<PathBuf> = tools::edit_paths(&call.name, &call.args)
+            .iter()
+            .map(|p| tools::resolve_for_write(folder, p).unwrap_or_else(|_| folder.join(p)))
+            .collect();
+        keys.sort();
+        keys.dedup();
+        let mut held = vec![];
+        for k in keys {
+            let lock = self.file_locks.lock().expect("file locks mutex").entry(k).or_default().clone();
+            held.push(lock.lock_owned().await);
+        }
+        held
+    }
+
+    async fn exec_call(
+        &self,
+        cx: &Cx<'_>,
+        call: &ToolCall,
+        images: &mut Vec<Part>,
+        emit: &mut (impl FnMut(TurnEvent) + Send),
+    ) -> Result<(String, bool)> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Cx { session_id, folder, tools_on, web_on, c, cancel, .. } = *cx;
+        let cancelled = || {
+            cx.stop.store(true, Relaxed);
+            Ok(("Cancelled by user.".to_string(), true))
+        };
+        if cx.stop.load(Relaxed) {
+            return cancelled();
+        }
+        if cx.last {
+            return Ok(("Error: tools are disabled on the last step. Reply with a summary of what was done and what remains.".into(), true));
+        }
+        if let Value::String(raw) = &call.args {
+            // argumen bukan JSON valid (mis. terpotong): jangan jalankan, jelaskan ke model
+            let shown: String = raw.chars().take(200).collect();
+            return Ok((format!("Error: the tool input was not valid JSON, so nothing ran. Received: {shown}. Send the arguments again as a JSON object."), true));
+        }
+        if call.name == ask::NAME && web_on {
+            // pertanyaan selalu sampai ke user, apa pun mode izinnya
+            if !ask::valid(&call.args) {
+                return Ok(("Error: questions is empty or malformed".into(), true));
+            }
+            return match self.ask(session_id, call, cancel, emit).await {
+                Decision::Answer(a) => Ok((a, false)),
+                Decision::Cancelled => cancelled(),
+                _ => Ok(("The user skipped the question. Continue with your best judgement and say what you assumed.".into(), false)),
+            };
+        }
+        if self.plan_blocked(session_id, &call.name)? {
+            // Mode plan: jangan jalankan, jangan tanya — langsung laporkan ke model.
+            return Ok((
+                "Blocked: plan mode is active, so tools that change files or run commands are disabled. \
+Present your plan and ask the user to approve it and switch out of plan mode to make changes."
+                    .into(),
+                true,
+            ));
+        }
+        let web = self.browser.get().filter(|_| tools_on && browser::handles(&call.name));
+        let needs = match web {
+            // localhost bebas; halaman lain (tujuan atau yang sedang terbuka) perlu izin
+            Some(_) if call.name == "terminal_read" => false,
+            Some(_) if call.name == "browser_open" => !browser::is_local(call.args["url"].as_str().unwrap_or("")),
+            Some(b) => {
+                let url = b.url(session_id);
+                !url.is_empty() && !browser::is_local(&url)
+            }
+            None => tools::needs_permission(&call.name) || web::needs_permission(&call.name, &call.args),
+        };
+        if needs && !self.auto_allowed(session_id, &call.name)? {
+            match self.ask(session_id, call, cancel, emit).await {
+                Decision::Allow | Decision::Always => {}
+                Decision::Cancelled => return cancelled(),
+                // menolak menghentikan giliran (seperti opencode): model tidak lanjut sendiri setelah ditolak
+                Decision::Deny | Decision::Answer(_) => {
+                    cx.stop.store(true, Relaxed);
+                    return Ok((
+                        "The user denied permission for this action. Do not retry it; explain what you wanted to do and ask how to proceed.".into(),
+                        true,
+                    ));
+                }
+            }
+            if cx.stop.load(Relaxed) {
+                return cancelled();
+            }
+        }
+        let _held = self.lock_files(folder, call).await;
+        let checkpoints: Vec<i64> = tools::edit_paths(&call.name, &call.args)
+            .iter()
+            .filter_map(|p| self.begin_checkpoint(session_id, folder, p))
+            .collect();
+        let (out, is_error, was_cancelled) = if let Some(b) = web {
+            tokio::select! {
+                r = b.run(session_id, &call.name, &call.args) => match r {
+                    Ok((text, image)) => {
+                        images.extend(image);
+                        (text, false, false)
+                    }
+                    Err(e) => (format!("Error: {e}"), true, false),
+                },
+                _ = cancel.notified() => ("Cancelled by user.".into(), true, true),
+            }
+        } else if web::handles(&call.name) && web_on {
+            tokio::select! {
+                r = web::run(&self.http, &c.base, &c.key, &call.name, &call.args) => match r {
+                    Ok(text) => (text, false, false),
+                    Err(e) => (format!("Error: {e}"), true, false),
+                },
+                _ = cancel.notified() => ("Cancelled by user.".into(), true, true),
+            }
+        } else if !tools_on {
+            (format!("Error: tool {} is not available here", call.name), true, false)
+        } else if call.name.starts_with("mcp__") {
+            cx.mcp.call(&call.name, &call.args, cancel).await
+        } else if call.name == "skill" {
+            match skills::run(cx.skills, &call.args) {
+                Ok(text) => (text, false, false),
+                Err(e) => (format!("Error: {e}"), true, false),
+            }
+        } else if call.name == "task" {
+            let job = Job { kind: c.kind, base: &c.base, key: &c.key, model: &c.model, window: cx.window, folder, skills: cx.skills };
+            self.run_subagent(job, &call.args, cancel, emit).await
+        } else if call.name == "wait" {
+            let o = tools::run_wait(folder, &call.args, cancel, &mut |text| emit(TurnEvent::Output { id: call.id.clone(), text })).await;
+            (o.text, o.is_error, o.cancelled)
+        } else if call.name == "bash" {
+            let o = tools::run_bash_live(folder, &call.args, cancel, &mut |text| emit(TurnEvent::Output { id: call.id.clone(), text })).await;
+            (o.text, o.is_error, o.cancelled)
+        } else {
+            exec_tool(folder, call, cancel).await
+        };
+        for id in checkpoints.into_iter().filter(|_| !was_cancelled) {
+            self.finish_checkpoint(id, is_error);
+        }
+        if was_cancelled {
+            cx.stop.store(true, Relaxed);
+        }
+        Ok((out, is_error))
+    }
+
     /// Jawab permintaan izin dari UI. Id yang sudah tidak berlaku diabaikan.
     pub fn respond_permission(&self, request_id: &str, decision: Decision) {
         if let Some(tx) = self.pending.lock().expect("pending mutex").remove(request_id) {
@@ -296,11 +497,33 @@ impl Core {
         cancel: &Notify,
         mut emit: impl FnMut(TurnEvent) + Send,
     ) -> Result<()> {
-        match self.run_turn_inner(session_id, text, attachments, pasted, cancel, &mut emit).await {
+        let mut res = self.run_turn_inner(session_id, text, attachments, pasted, cancel, &mut emit).await;
+        // Pesan yang masuk tepat setelah langkah terakhir dijalankan sebagai giliran lanjutan.
+        while res.is_ok() {
+            let rest = self.take_steers(session_id);
+            if rest.is_empty() {
+                break;
+            }
+            res = self.run_turn_inner(session_id, &rest.join("\n\n"), &[], &[], cancel, &mut emit).await;
+        }
+        match res {
             Ok(()) => emit(TurnEvent::Done),
             Err(e) => emit(TurnEvent::Error { message: e.to_string() }),
         }
         Ok(())
+    }
+
+    /// Pesan user saat agent masih bekerja: masuk di batas langkah berikutnya, tanpa menghentikan giliran.
+    pub fn steer(&self, session_id: &str, text: &str) {
+        self.steers.lock().expect("steers mutex").entry(session_id.into()).or_default().push(text.trim().into());
+    }
+
+    pub fn clear_steers(&self, session_id: &str) {
+        self.steers.lock().expect("steers mutex").remove(session_id);
+    }
+
+    fn take_steers(&self, session_id: &str) -> Vec<String> {
+        self.steers.lock().expect("steers mutex").remove(session_id).unwrap_or_default()
     }
 
     async fn run_turn_inner(
@@ -330,12 +553,18 @@ impl Core {
 
         // Kompaksi otomatis sebelum pesan baru masuk, supaya request tidak melewati batas context.
         let window = self.window_for(&c.provider_id, &c.model);
-        let limit = (window as f64 * AUTO_COMPACT_RATIO) as u32;
-        if self.history(session_id, true)?.len() >= 2 && self.used_tokens(session_id, &[])? >= limit {
-            emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
-            if !self.compact_inner(session_id, cancel, emit).await? {
-                // dibatalkan saat kompaksi
-                return Ok(());
+        let limit = (window.saturating_sub(OUTPUT_RESERVE) as f64 * AUTO_COMPACT_RATIO) as u32;
+        let incoming: Vec<Part> = pasted.iter().cloned().chain([Part::Text { text: text.into() }]).collect();
+        if self.history(session_id, true)?.len() >= 2 {
+            let used = self.used_tokens(session_id, &incoming)?;
+            if used >= limit {
+                emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
+                if !self.compact_inner(session_id, cancel, emit).await? {
+                    // dibatalkan saat kompaksi
+                    return Ok(());
+                }
+            } else {
+                self.precompute(session_id, &c, window, limit, used);
             }
         }
 
@@ -394,18 +623,30 @@ impl Core {
 
         let mut compactions = 0;
         let mut overflow_retried = false;
+        let mut cut_streak = 0;
         let mut last_results: Vec<Part> = Vec::new();
         let max_steps = self.max_steps();
         for step in 0..max_steps {
+            for t in self.take_steers(session_id) {
+                self.save(session_id, "user", &[Part::Text { text: t }], emit)?;
+            }
+            // Langkah terakhir: model diminta menutup dengan jawaban, tool tidak dijalankan lagi.
+            let last = step + 1 == max_steps;
+            let sys = if last { format!("{system}\n\n{LAST_STEP_PROMPT}") } else { String::new() };
             // Di tengah loop tool context juga bisa penuh: rangkum dulu, lalu lanjutkan tugasnya.
-            if step > 0 && compactions < MAX_TURN_COMPACTIONS && self.used_tokens(session_id, &last_results)? >= limit {
-                compactions += 1;
-                emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
-                match self.compact_mid_turn(session_id, cancel, emit).await {
-                    Ok(true) => {}
-                    Ok(false) => return Ok(()),
-                    // Gagal merangkum bukan alasan menghentikan tugas; coba lanjut apa adanya.
-                    Err(e) => emit(TurnEvent::Status { text: format!("Compaction failed: {e}") }),
+            if step > 0 {
+                let used = self.used_tokens(session_id, &last_results)?;
+                if compactions < MAX_TURN_COMPACTIONS && used >= limit {
+                    compactions += 1;
+                    emit(TurnEvent::Status { text: "Context almost full — compacting…".into() });
+                    match self.compact_mid_turn(session_id, cancel, emit).await {
+                        Ok(true) => {}
+                        Ok(false) => return Ok(()),
+                        // Gagal merangkum bukan alasan menghentikan tugas; coba lanjut apa adanya.
+                        Err(e) => emit(TurnEvent::Status { text: format!("Compaction failed: {e}") }),
+                    }
+                } else {
+                    self.precompute(session_id, &c, window, limit, used);
                 }
             }
             last_results.clear();
@@ -417,18 +658,49 @@ impl Core {
                 base: &c.base,
                 key: &c.key,
                 model: &c.model,
-                system: &system,
+                system: if last { &sys } else { &system },
                 messages: &history,
                 tools: &defs,
             };
-            let Attempt { result, answer, reasoning, usage } = self.stream_retry(&request, cancel, true, emit).await;
+            // Semua tool dijalankan bersamaan (seperti opencode). Tool baca yang sudah lengkap dimulai selagi
+            // model masih menulis; sisanya (yang mungkin minta izin atau mengubah file) setelah jawabannya tersimpan.
+            let shared: Emitter = std::sync::Mutex::new(&mut *emit);
+            let mut e2 = |ev: TurnEvent| (shared.lock().expect("emit mutex"))(ev);
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let cx = Cx { session_id, folder: &folder, tools_on, web_on, last, window, c: &c, skills: &skills, mcp: &mcp, cancel, stop: &stop, em: &shared };
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ToolCall>();
+            let mut running = futures_util::stream::FuturesUnordered::new();
+            let mut done: std::collections::HashMap<String, Out> = Default::default();
+            let mut started: std::collections::HashSet<String> = Default::default();
+            let mut stream = std::pin::pin!(async {
+                let r = self
+                    .stream_retry_with(&request, cancel, true, &mut |ev| (shared.lock().expect("emit mutex"))(ev), &mut |call| {
+                        let _ = tx.send(call.clone());
+                    })
+                    .await;
+                drop(tx);
+                r
+            });
+            let Attempt { result, answer, reasoning, usage } = loop {
+                tokio::select! {
+                    a = &mut stream => break a,
+                    Some(call) = rx.recv() => {
+                        if !last && Self::reads_early(&call, tools_on, web_on) && started.insert(call.id.clone()) {
+                            running.push(self.start(&cx, call));
+                        }
+                    }
+                    Some((id, out)) = futures_util::StreamExt::next(&mut running), if !running.is_empty() => {
+                        done.insert(id, out);
+                    }
+                }
+            };
 
             // Provider menolak karena context penuh (perkiraan window meleset): rangkum lalu ulangi.
             if let Err(e) = &result {
                 if !overflow_retried && answer.is_empty() && retry::classify(e) == Failure::Overflow {
                     overflow_retried = true;
-                    emit(TurnEvent::Status { text: "Context limit reached — compacting and retrying…".into() });
-                    if !self.compact_mid_turn(session_id, cancel, emit).await? {
+                    e2(TurnEvent::Status { text: "Context limit reached — compacting and retrying…".into() });
+                    if !self.compact_mid_turn(session_id, cancel, &mut e2).await? {
                         return Ok(());
                     }
                     continue;
@@ -436,10 +708,12 @@ impl Core {
             }
 
             // Simpan apa pun yang sudah diterima, juga saat error di tengah stream atau dibatalkan.
-            let (calls, cancelled, err) = match result {
-                Ok(r) => (r.calls, r.cancelled, None),
-                Err(e) => (vec![], false, Some(e)),
+            let (calls, cancelled, truncated, err) = match result {
+                Ok(r) => (r.calls, r.cancelled, r.truncated, None),
+                Err(e) => (vec![], false, false, Some(e)),
             };
+            // Respons terpotong batas output: tool call-nya bisa setengah jadi, jadi tidak dijalankan.
+            let calls = if truncated { vec![] } else { calls };
             let mut parts: Vec<Part> = Vec::new();
             if !reasoning.is_empty() {
                 parts.push(Part::Thinking { text: reasoning });
@@ -450,8 +724,11 @@ impl Core {
             for call in &calls {
                 parts.push(Part::ToolCall { id: call.id.clone(), name: call.name.clone(), args: call.args.clone() });
             }
+            if truncated && parts.is_empty() {
+                parts.push(Part::Text { text: "(response cut off)".into() });
+            }
             if !parts.is_empty() {
-                self.save(session_id, "assistant", &parts, emit)?;
+                self.save(session_id, "assistant", &parts, &mut e2)?;
             }
             if let Some((i, o)) = usage {
                 self.conn().execute(
@@ -462,136 +739,49 @@ impl Core {
             if let Some(e) = err {
                 return Err(e);
             }
-            if cancelled || calls.is_empty() {
+            if truncated && !cancelled {
+                cut_streak += 1;
+                if cut_streak > MAX_CONTINUATIONS {
+                    return Err(Error::msg("Response still truncated after two output token limit continuations"));
+                }
+                self.save(session_id, "user", &[Part::Text { text: CONTINUE_AFTER_CUT.into() }], &mut e2)?;
+                continue;
+            }
+            cut_streak = 0;
+            if cancelled {
+                return Ok(());
+            }
+            if calls.is_empty() {
+                if self.steers.lock().expect("steers mutex").contains_key(session_id) {
+                    continue; // ada pesan baru dari user: lanjut menjawabnya
+                }
                 return Ok(());
             }
 
-            // Jalankan tool satu per satu. Kalau dibatalkan di tengah, sisanya diberi hasil "Cancelled".
+            // Sisa tool dimulai sekarang; semuanya berjalan bersamaan, hasilnya dikumpulkan sesuai urutan panggilan.
+            while let Ok(call) = rx.try_recv() {
+                if !last && Self::reads_early(&call, tools_on, web_on) && started.insert(call.id.clone()) {
+                    running.push(self.start(&cx, call));
+                }
+            }
+            for call in &calls {
+                if started.insert(call.id.clone()) {
+                    running.push(self.start(&cx, call.clone()));
+                }
+            }
+            while let Some((id, out)) = futures_util::StreamExt::next(&mut running).await {
+                done.insert(id, out);
+            }
             let mut results: Vec<Part> = Vec::with_capacity(calls.len());
             let mut images = vec![];
-            let mut stopped = false;
             for call in calls {
-                let (content, is_error) = if stopped {
-                    ("Cancelled by user.".to_string(), true)
-                } else if call.name == ask::NAME && web_on {
-                    // pertanyaan selalu sampai ke user, apa pun mode izinnya
-                    if !ask::valid(&call.args) {
-                        ("Error: questions is empty or malformed".to_string(), true)
-                    } else {
-                        match self.ask(session_id, &call, cancel, emit).await {
-                            Decision::Answer(a) => (a, false),
-                            Decision::Cancelled => {
-                                stopped = true;
-                                ("Cancelled by user.".to_string(), true)
-                            }
-                            _ => ("The user skipped the question. Continue with your best judgement and say what you assumed.".to_string(), false),
-                        }
-                    }
-                } else {
-                    if self.plan_blocked(session_id, &call.name)? {
-                        // Mode plan: jangan jalankan, jangan tanya — langsung laporkan ke model.
-                        (
-                            "Blocked: plan mode is active, so tools that change files or run commands are disabled. \
-Present your plan and ask the user to approve it and switch out of plan mode to make changes."
-                                .to_string(),
-                            true,
-                        )
-                    } else {
-                        let mut go = true;
-                        let web = self.browser.get().filter(|_| tools_on && browser::handles(&call.name));
-                        let needs = match web {
-                            // localhost bebas; halaman lain (tujuan atau yang sedang terbuka) perlu izin
-                            Some(_) if call.name == "terminal_read" => false,
-                            Some(_) if call.name == "browser_open" => !browser::is_local(call.args["url"].as_str().unwrap_or("")),
-                            Some(b) => {
-                                let url = b.url(session_id);
-                                !url.is_empty() && !browser::is_local(&url)
-                            }
-                            None => tools::needs_permission(&call.name) || web::needs_permission(&call.name, &call.args),
-                        };
-                        if needs && !self.auto_allowed(session_id, &call.name)? {
-                            match self.ask(session_id, &call, cancel, emit).await {
-                                Decision::Allow | Decision::Always => {}
-                                Decision::Deny | Decision::Answer(_) => go = false,
-                                Decision::Cancelled => {
-                                    stopped = true;
-                                    go = false;
-                                }
-                            }
-                        }
-                        if stopped {
-                            ("Cancelled by user.".to_string(), true)
-                        } else if !go {
-                            (
-                                "The user denied permission for this action. Do not retry it; explain what you wanted \
-to do and ask how to proceed."
-                                    .to_string(),
-                                true,
-                            )
-                        } else {
-                            let checkpoint = call
-                                .args
-                                .get("path")
-                                .and_then(|p| p.as_str())
-                                .filter(|_| tools::is_edit(&call.name))
-                                .and_then(|p| self.begin_checkpoint(session_id, &folder, p));
-                            let (out, is_error, was_cancelled) = if let Some(b) = web {
-                                tokio::select! {
-                                    r = b.run(session_id, &call.name, &call.args) => match r {
-                                        Ok((text, image)) => {
-                                            images.extend(image);
-                                            (text, false, false)
-                                        }
-                                        Err(e) => (format!("Error: {e}"), true, false),
-                                    },
-                                    _ = cancel.notified() => ("Cancelled by user.".into(), true, true),
-                                }
-                            } else if web::handles(&call.name) && web_on {
-                                tokio::select! {
-                                    r = web::run(&self.http, &c.base, &c.key, &call.name, &call.args) => match r {
-                                        Ok(text) => (text, false, false),
-                                        Err(e) => (format!("Error: {e}"), true, false),
-                                    },
-                                    _ = cancel.notified() => ("Cancelled by user.".into(), true, true),
-                                }
-                            } else if !tools_on {
-                                (format!("Error: tool {} is not available here", call.name), true, false)
-                            } else if call.name.starts_with("mcp__") {
-                                mcp.call(&call.name, &call.args, cancel).await
-                            } else if call.name == "skill" && tools_on {
-                                match skills::run(&skills, &call.args) {
-                                    Ok(text) => (text, false, false),
-                                    Err(e) => (format!("Error: {e}"), true, false),
-                                }
-                            } else if call.name == "task" && tools_on {
-                                let job = Job {
-                                    kind: c.kind,
-                                    base: &c.base,
-                                    key: &c.key,
-                                    model: &c.model,
-                                    window,
-                                    folder: &folder,
-                                    skills: &skills,
-                                };
-                                self.run_subagent(job, &call.args, cancel, emit).await
-                            } else {
-                                exec_tool(&folder, &call, cancel).await
-                            };
-                            if let Some(id) = checkpoint.filter(|_| !was_cancelled) {
-                                self.finish_checkpoint(id, is_error);
-                            }
-                            stopped = was_cancelled;
-                            (out, is_error)
-                        }
-                    }
-                };
-                if !is_error {
-                    images.extend(tools::image_of(&folder, &call.name, &call.args));
-                }
-                results.push(Part::ToolResult { id: call.id, content, is_error });
+                let out = done.remove(&call.id).unwrap_or_else(|| Out { content: "Error: tool did not run".into(), is_error: true, images: vec![] });
+                images.extend(out.images);
+                results.push(Part::ToolResult { id: call.id, content: out.content, is_error: out.is_error });
             }
+            let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
             results.append(&mut images); // gambar ikut pesan "tool" yang sama, setelah semua hasil
-            self.save(session_id, "tool", &results, emit)?;
+            self.save(session_id, "tool", &results, &mut e2)?;
             last_results = results;
             if stopped {
                 return Ok(());
@@ -611,18 +801,17 @@ to do and ask how to proceed."
             [session_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        if input == 0 {
-            return Ok(self.context_usage(session_id)?.used);
-        }
         let extra: u32 = pending
             .iter()
             .map(|p| match p {
                 Part::ToolResult { content, .. } => estimate_tokens(content),
+                Part::Text { text } => estimate_tokens(text),
                 Part::Image { .. } => 1500,
                 _ => 0,
             })
             .sum();
-        Ok(input + output + extra)
+        let base = if input == 0 { self.context_usage(session_id)?.used } else { input + output };
+        Ok(base + extra)
     }
 
     pub fn context_usage(&self, session_id: &str) -> Result<ContextUsage> {
@@ -685,5 +874,25 @@ mod image_limit_tests {
             _ => None,
         }).collect();
         assert_eq!(kept, ["mine", "new"]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn edits_to_the_same_file_wait_for_each_other() {
+        let d = std::env::temp_dir().join(format!("zcode-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let core = Core::open(&d.join("t.db")).unwrap();
+        let call = |id: &str, path: &str| ToolCall { id: id.into(), name: "edit".into(), args: serde_json::json!({"path": path}) };
+        let held = core.lock_files(&d, &call("1", "a.txt")).await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), core.lock_files(&d, &call("2", "a.txt"))).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), core.lock_files(&d, &call("3", "b.txt"))).await.is_ok(), "file lain tidak menunggu");
+        drop(held);
+        assert!(tokio::time::timeout(Duration::from_millis(100), core.lock_files(&d, &call("4", "a.txt"))).await.is_ok());
+        std::fs::remove_dir_all(&d).ok();
     }
 }

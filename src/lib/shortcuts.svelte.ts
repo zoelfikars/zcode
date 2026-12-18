@@ -1,11 +1,21 @@
 import { editor } from './editor.svelte';
 import { store, type Pane } from './store.svelte';
+import { terminalGroup } from './terminals.svelte';
 
 const KEY = 'zcode.shortcuts';
 const focus = (selector: string) => requestAnimationFrame(() => document.querySelector<HTMLElement>(selector)?.focus());
 const pane = (id: Pane) => () => (store.panel = store.panel === id ? null : id);
 
-const editorOpen = () => store.panel === 'files' && store.active?.kind === 'project' && !!store.active.folder;
+const hasProject = () => store.active?.kind === 'project' && !!store.active.folder;
+const editorOpen = () => store.panel === 'files' && hasProject();
+
+function newTerminal() {
+  const s = store.active!;
+  const g = terminalGroup(s.id, s.folder!);
+  const open = store.panel === 'terminal';
+  store.panel = 'terminal';
+  if (open || g.list.length) g.add(); // grup kosong dibuatkan terminal pertamanya oleh panel saat dibuka
+}
 
 /** `when` = shortcut hanya berlaku selama itu benar; di luar itu tombolnya dibiarkan lewat. */
 export const ACTIONS: { id: string; label: string; keys: string; run: () => void; when?: () => boolean }[] = [
@@ -20,6 +30,7 @@ export const ACTIONS: { id: string; label: string; keys: string; run: () => void
   { id: 'files', label: 'Editor panel', keys: 'Ctrl+Shift+E', run: pane('files') },
   { id: 'changes', label: 'Changes panel', keys: 'Ctrl+Shift+D', run: pane('changes') },
   { id: 'terminal', label: 'Terminal panel', keys: 'Ctrl+`', run: pane('terminal') },
+  { id: 'newTerminal', label: 'New terminal', keys: 'Ctrl+Shift+`', run: newTerminal, when: hasProject },
   { id: 'browser', label: 'Browser panel', keys: 'Ctrl+Shift+B', run: pane('browser') },
   { id: 'graph', label: 'Git Graph panel', keys: 'Ctrl+Shift+G', run: pane('graph') },
 ];
@@ -66,7 +77,7 @@ class Shortcuts {
     const pressed = combo(e);
     const action = pressed && ACTIONS.find((a) => this.keys[a.id] === pressed);
     // di dalam terminal, kombinasi Ctrl milik shell; hanya tombol panel terminal yang tetap jalan
-    if (!action || (action.id !== 'terminal' && (e.target as Element).closest?.('.xterm')) || action.when?.() === false) return;
+    if (!action || (!action.id.toLowerCase().endsWith('terminal') && (e.target as Element).closest?.('.xterm')) || action.when?.() === false) return;
     e.preventDefault();
     e.stopPropagation();
     action.run();

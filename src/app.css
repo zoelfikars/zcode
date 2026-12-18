@@ -150,6 +150,7 @@ details.tool b { font-weight: 600; }
 .badge { font-size: 11px; color: var(--hot); border: 1px solid var(--hot); border-radius: 6px; padding: 0 6px; }
 .tbody { border-top: 1px solid var(--line); }
 .tbody pre { margin: 0; padding: 8px 12px; max-height: 300px; overflow: auto; font: 12px/1.5 var(--mono); background: var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tbody pre.live { contain: content; }
 .tbody pre.cmd { border-bottom: 1px solid var(--line); }
 .rline { padding: 5px 12px; color: var(--muted); font-size: 12px; }
 .diff { font: 12px/1.5 var(--mono); max-height: 320px; overflow: auto; background: var(--code); }
