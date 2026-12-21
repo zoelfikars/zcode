@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { api, errText } from '../lib/api';
   import { store } from '../lib/store.svelte';
   import type { Change, GitInfo, GitOp } from '../lib/types';
@@ -14,6 +15,8 @@
   let selected = $state<{ change: Change; staged: boolean; text: string } | null>(null);
   let diffLoading = $state(false);
   let diffRequest = 0;
+  let refreshRequest = 0;
+  let refreshing = $state(false);
   let message = $state('');
   let amend = $state(false);
   let busy = $state('');
@@ -47,15 +50,22 @@
     const request = ++diffRequest;
     selected = { change, staged: isStaged, text: '' };
     diffLoading = true;
-    const text = await diffOf(change, isStaged);
-    if (request !== diffRequest) return;
-    selected = { change, staged: isStaged, text };
-    diffLoading = false;
+    try {
+      const text = await diffOf(change, isStaged);
+      if (request !== diffRequest) return;
+      selected = { change, staged: isStaged, text };
+    } finally {
+      if (request === diffRequest) diffLoading = false;
+    }
   }
 
   async function refresh() {
+    if (refreshing || !folder) return;
+    refreshing = true;
+    const request = ++refreshRequest;
     try {
       const [nextChanges, nextInfo] = await Promise.all([api.gitStatus(folder), api.gitInfo(folder)]);
+      if (request !== refreshRequest) return;
       changes = nextChanges;
       info = nextInfo;
       error = '';
@@ -73,8 +83,11 @@
         diffLoading = false;
       }
     } catch (e) {
+      if (request !== refreshRequest) return;
       error = errText(e);
       changes ??= [];
+    } finally {
+      if (request === refreshRequest) refreshing = false;
     }
   }
 
@@ -156,8 +169,15 @@
   }
 
   // Muat saat dibuka, dan lagi setiap giliran model selesai (tool mungkin mengubah file).
+  let wasBusy = store.busy;
   $effect(() => {
-    if (!store.busy) void refresh();
+    const busy = store.busy;
+    if (wasBusy && !busy && !refreshing && folder) void refresh();
+    wasBusy = busy;
+  });
+
+  onMount(() => {
+    if (folder) void refresh();
   });
 </script>
 
@@ -188,7 +208,7 @@
       {/if}
     {/if}
       </div>
-      <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
+      <button class="icon-btn" title="Refresh" onclick={refresh} disabled={refreshing}><Icon name="refresh" size={14} /></button>
     </div>
     <div class="git-actions">
     <button class="small" disabled={!!busy} title="Fetch" onclick={() => op('Fetching…', { type: 'fetch' })}>Fetch</button>
@@ -214,7 +234,7 @@
     {#if error}<small class="ssherr">{error}</small>{/if}
   </div>
     <div class="tree">
-    {#if !changes}<p class="muted pad">Loading…</p>{:else if !changes.length}<p class="muted pad">Working tree clean.</p>{/if}
+    {#if refreshing}<p class="muted pad">Loading…</p>{:else if !changes}<p class="muted pad">Loading…</p>{:else if !changes.length}<p class="muted pad">Working tree clean.</p>{/if}
     {#each groups as g}
       {#if g.items.length}
         <div class="ghead2">
@@ -257,7 +277,7 @@
         <span class="st st-{letter === '?' ? 'new' : letter}">{letter === '?' ? 'U' : letter === 'U' ? '!' : letter}</span>
         <span class="trunc ppath" title={selected.change.path}>{selected.change.path}</span>
         {#if selected.staged}<span class="staged">Staged</span>{/if}
-        <button class="icon-btn" title="Refresh" onclick={refresh}><Icon name="refresh" size={14} /></button>
+        <button class="icon-btn" title="Refresh" onclick={refresh} disabled={refreshing}><Icon name="refresh" size={14} /></button>
       </div>
       {#if diffLoading}
         <div class="edempty muted"><span class="spin"></span><p>Loading diff…</p></div>
