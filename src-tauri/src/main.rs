@@ -515,6 +515,29 @@ async fn git_show(folder: String, hash: String) -> Res<String> {
     blocking(move || gitview::show(folder.as_ref(), &hash)).await
 }
 
+// ---------- api tester ----------
+
+#[tauri::command]
+async fn api_load(folder: String) -> Res<zcode_core::apitester::ApiStoreData> {
+    blocking(move || zcode_core::apitester::load(folder.as_ref())).await
+}
+
+#[tauri::command]
+async fn api_save(folder: String, data: zcode_core::apitester::ApiStoreData) -> Res<()> {
+    blocking(move || zcode_core::apitester::save(folder.as_ref(), &data)).await
+}
+
+#[tauri::command]
+async fn api_send(
+    s: State<'_, AppState>,
+    folder: String,
+    env_id: Option<String>,
+    request: zcode_core::apitester::ApiRequest,
+) -> Res<zcode_core::apitester::ApiResponse> {
+    let http = s.core.http_client();
+    zcode_core::apitester::send(&http, folder.as_ref(), env_id.as_deref(), request).await
+}
+
 // ---------- edit pesan ----------
 
 #[tauri::command]
@@ -637,6 +660,9 @@ fn main() {
             term_write,
             term_resize,
             term_close,
+            api_load,
+            api_save,
+            api_send,
         ]))
         .build(tauri::generate_context!())
         .expect("failed to start zcode")

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { store, type Pane } from '../lib/store.svelte';
+  import ApiPane from './ApiPane.svelte';
   import BrowserPane from './BrowserPane.svelte';
   import ChangesPane from './ChangesPane.svelte';
   import FilesPane from './FilesPane.svelte';
@@ -13,6 +14,7 @@
     { id: 'terminal', label: 'Terminal' },
     { id: 'browser', label: 'Browser' },
     { id: 'graph', label: 'Git Graph' },
+    { id: 'api', label: 'API Tester' },
   ];
   const KEY = 'zcode.panelWidth';
   let width = $state(Number(localStorage.getItem(KEY)) || 440);
@@ -53,6 +55,7 @@
         {#if store.panel === 'files'}<FilesPane folder={project.folder} />
         {:else if store.panel === 'changes'}<ChangesPane folder={project.folder} />
         {:else if store.panel === 'graph'}<GraphPane folder={project.folder} />
+        {:else if store.panel === 'api'}<ApiPane folder={project.folder} />
         {:else}<TerminalPane sessionId={project.id} folder={project.folder} />{/if}
       {/key}
     {:else}

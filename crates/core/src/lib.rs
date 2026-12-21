@@ -1,6 +1,7 @@
 //! zcode-core: logika inti harness (provider, sesi, instruksi, context).
 //! Tidak bergantung pada UI sama sekali.
 
+pub mod apitester;
 pub mod ask;
 pub mod browser;
 pub mod chat;

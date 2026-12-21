@@ -77,3 +77,33 @@ export type GitOp =
   | { type: 'commit'; message: string; amend: boolean; all: boolean }
   | { type: 'switch' | 'create'; branch: string }
   | { type: 'fetch' | 'pull' | 'push' | 'stash' | 'stashPop' };
+
+export interface KvItem { id: string; key: string; value: string; enabled: boolean; secret?: boolean }
+export interface FormItem { id: string; key: string; value: string; kind: 'text' | 'file'; enabled: boolean }
+export type ApiAuth =
+  | { type: 'none' }
+  | { type: 'bearer'; token: string }
+  | { type: 'basic'; username: string; password: string }
+  | { type: 'apikey'; key: string; value: string; addTo: 'header' | 'query' };
+export type ApiBody =
+  | { type: 'none' }
+  | { type: 'raw'; format: 'json' | 'text' | 'xml' | 'html'; text: string }
+  | { type: 'urlencoded'; items: KvItem[] }
+  | { type: 'formdata'; items: FormItem[] };
+export interface ApiRequest {
+  id: string; name: string; method: string; url: string;
+  params: KvItem[]; headers: KvItem[]; auth: ApiAuth; body: ApiBody; insecure?: boolean;
+}
+export interface ApiCollection { id: string; name: string; requests: ApiRequest[] }
+export interface ApiEnv { id: string; name: string; vars: KvItem[] }
+export interface ApiHistoryItem {
+  id: string; timestamp: number; request: ApiRequest;
+  status: number | null; statusText: string; durationMs: number; sizeBytes: number; error: string | null;
+}
+export interface ApiStoreData {
+  collections: ApiCollection[]; environments: ApiEnv[]; activeEnvId: string | null; history: ApiHistoryItem[];
+}
+export interface ApiResponse {
+  status: number; statusText: string; headers: [string, string][]; body: string;
+  isBase64: boolean; contentType: string; durationMs: number; sizeBytes: number; finalUrl: string;
+}

@@ -11,6 +11,7 @@
     { id: 'terminal', icon: 'terminal', label: 'Terminal' },
     { id: 'browser', icon: 'globe', label: 'Browser' },
     { id: 'graph', icon: 'branch', label: 'Git Graph' },
+    { id: 'api', icon: 'api', label: 'API Tester' },
   ];
   // Ubah judul langsung di top bar. Id disimpan supaya ganti sesi saat mengetik tidak salah sasaran.
   let editing = $state<string | null>(null);

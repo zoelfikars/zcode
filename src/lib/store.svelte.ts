@@ -8,7 +8,7 @@ import type {
   RewindPreview, Pasted, ToolInfo, ContextUsage, Kind, Message, Model, PermissionMode, PermissionRequest, Provider, Session, SessionKind, TurnEvent, Decision } from './types';
 
 const SIDEBAR_KEY = 'zcode.sidebar';
-export type Pane = 'files' | 'changes' | 'terminal' | 'browser' | 'graph';
+export type Pane = 'files' | 'changes' | 'terminal' | 'browser' | 'graph' | 'api';
 
 /** Ambil nama file yang di-tag dengan `@path` / `@"path dengan spasi"` dari teks. */
 export function extractTags(text: string, known: Set<string>): string[] {

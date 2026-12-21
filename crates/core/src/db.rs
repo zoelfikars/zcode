@@ -84,6 +84,10 @@ impl Core {
         let _ = self.browser.set(browser);
     }
 
+    pub fn http_client(&self) -> reqwest::Client {
+        self.http.clone()
+    }
+
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().expect("db mutex poisoned")
     }

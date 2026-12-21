@@ -33,6 +33,7 @@ export const ACTIONS: { id: string; label: string; keys: string; run: () => void
   { id: 'newTerminal', label: 'New terminal', keys: 'Ctrl+Shift+`', run: newTerminal, when: hasProject },
   { id: 'browser', label: 'Browser panel', keys: 'Ctrl+Shift+B', run: pane('browser') },
   { id: 'graph', label: 'Git Graph panel', keys: 'Ctrl+Shift+G', run: pane('graph') },
+  { id: 'api', label: 'API Tester panel', keys: 'Ctrl+Shift+A', run: pane('api') },
 ];
 
 const NAMES: Record<string, string> = { Backquote: '`', Comma: ',', Period: '.', Slash: '/', Semicolon: ';', Minus: '-', Equal: '=', Space: 'Space' };

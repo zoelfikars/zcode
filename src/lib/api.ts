@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, SkillRepo, Pasted, GitInfo, GitSshStatus, GitOp, Decision } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, SkillRepo, Pasted, GitInfo, GitSshStatus, GitOp, Decision, ApiStoreData, ApiRequest, ApiResponse } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -54,6 +54,9 @@ export const api = {
     invoke<string>('git_diff', { folder, path, oldPath, untracked, staged }),
   gitLog: (folder: string, limit: number) => invoke<Commit[]>('git_log', { folder, limit }),
   gitShow: (folder: string, hash: string) => invoke<string>('git_show', { folder, hash }),
+  apiLoad: (folder: string) => invoke<ApiStoreData>('api_load', { folder }),
+  apiSave: (folder: string, data: ApiStoreData) => invoke<void>('api_save', { folder, data }),
+  apiSend: (folder: string, envId: string | null, request: ApiRequest) => invoke<ApiResponse>('api_send', { folder, envId, request }),
   clear: (sessionId: string) => invoke<void>('clear_session', { sessionId }),
   rewindPreview: (sessionId: string, messageId: string) => invoke<RewindPreview>('rewind_preview', { sessionId, messageId }),
   rewind: (sessionId: string, messageId: string, restoreFiles: boolean) =>

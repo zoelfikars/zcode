@@ -216,6 +216,9 @@ const handlers: Record<string, (a: Any) => Any> = {
     };
   },
   git_branch: () => 'main',
+  api_load: () => ({ collections: [{ id: 'c1', name: 'Default', requests: [] }], environments: [], activeEnvId: null, history: [] }),
+  api_save: () => null,
+  api_send: () => ({ status: 200, statusText: 'OK', headers: [['content-type', 'application/json']], body: '{"ok":true}', isBase64: false, contentType: 'application/json', durationMs: 12, sizeBytes: 11, finalUrl: 'http://localhost' }),
   send_message: sendMessage,
   browser: () => null,
   browser_subscribe: () => null,
