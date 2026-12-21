@@ -208,6 +208,7 @@ struct Out {
     content: String,
     is_error: bool,
     images: Vec<Part>,
+    duration_ms: Option<u64>,
 }
 
 pub(crate) async fn exec_tool(folder: &Path, c: &ToolCall, cancel: &Notify) -> (String, bool, bool) {
@@ -238,6 +239,7 @@ impl Core {
     /// Satu panggilan tool sebagai future yang bisa dijalankan bersama yang lain.
     fn start<'a>(&'a self, cx: &'a Cx<'a>, call: ToolCall) -> impl std::future::Future<Output = (String, Out)> + 'a {
         async move {
+            let started = std::time::Instant::now();
             let mut emit = |ev: TurnEvent| (cx.em.lock().expect("emit mutex"))(ev);
             let mut images = vec![];
             let (content, is_error) = match self.exec_call(cx, &call, &mut images, &mut emit).await {
@@ -247,7 +249,7 @@ impl Core {
             if !is_error {
                 images.extend(tools::image_of(cx.folder, &call.name, &call.args));
             }
-            (call.id, Out { content, is_error, images })
+            (call.id, Out { content, is_error, images, duration_ms: Some(started.elapsed().as_millis() as u64) })
         }
     }
 
@@ -775,9 +777,9 @@ Present your plan and ask the user to approve it and switch out of plan mode to 
             let mut results: Vec<Part> = Vec::with_capacity(calls.len());
             let mut images = vec![];
             for call in calls {
-                let out = done.remove(&call.id).unwrap_or_else(|| Out { content: "Error: tool did not run".into(), is_error: true, images: vec![] });
+                let out = done.remove(&call.id).unwrap_or_else(|| Out { content: "Error: tool did not run".into(), is_error: true, images: vec![], duration_ms: None });
                 images.extend(out.images);
-                results.push(Part::ToolResult { id: call.id, content: out.content, is_error: out.is_error });
+                results.push(Part::ToolResult { id: call.id, content: out.content, is_error: out.is_error, duration_ms: out.duration_ms });
             }
             let stopped = stop.load(std::sync::atomic::Ordering::Relaxed);
             results.append(&mut images); // gambar ikut pesan "tool" yang sama, setelah semua hasil

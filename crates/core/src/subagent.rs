@@ -132,7 +132,7 @@ citing file paths and line numbers. Your reply is all the caller sees.\n{}",
                 if !is_error {
                     images.extend(tools::image_of(job.folder, &call.name, &call.args));
                 }
-                results.push(Part::ToolResult { id: call.id.clone(), content, is_error });
+                results.push(Part::ToolResult { id: call.id.clone(), content, is_error, duration_ms: None });
             }
             results.append(&mut images);
             history.push(ChatMessage { role: "tool".into(), parts: results });

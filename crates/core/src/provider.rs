@@ -32,6 +32,9 @@ pub enum Part {
         content: String,
         #[serde(default)]
         is_error: bool,
+        /// Lama eksekusi tool dalam milidetik.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     /// Ringkasan hasil kompaksi; menggantikan pesan sebelumnya saat dikirim ke model. `keep_from` = nomor urut pesan
     /// pertama yang tetap dikirim utuh di sampingnya (percakapan terbaru).
@@ -514,7 +517,7 @@ pub fn anthropic_messages(messages: &[ChatMessage]) -> Vec<Value> {
             "tool" => json!({
                 "role": "user",
                 "content": m.parts.iter().filter_map(|p| match p {
-                    Part::ToolResult { id, content, is_error } =>
+                    Part::ToolResult { id, content, is_error, .. } =>
                         Some(json!({"type": "tool_result", "tool_use_id": id, "content": content, "is_error": is_error})),
                     _ => None,
                 }).chain(anthropic_images(&m.parts)).collect::<Vec<_>>()
@@ -802,7 +805,7 @@ mod tests {
                     Part::ToolCall { id: "c1".into(), name: "grep".into(), args: json!({"pattern": "x"}) },
                 ],
             },
-            ChatMessage { role: "tool".into(), parts: vec![Part::ToolResult { id: "c1".into(), content: "a:1".into(), is_error: false }] },
+            ChatMessage { role: "tool".into(), parts: vec![Part::ToolResult { id: "c1".into(), content: "a:1".into(), is_error: false, duration_ms: None }] },
         ]
     }
 
@@ -826,7 +829,7 @@ mod tests {
     fn part_json_is_backward_compatible() {
         let p: Part = serde_json::from_str(r#"{"type":"text","text":"lama"}"#).unwrap();
         assert_eq!(p, Part::Text { text: "lama".into() });
-        let r = serde_json::to_value(Part::ToolResult { id: "i".into(), content: "c".into(), is_error: true }).unwrap();
+        let r = serde_json::to_value(Part::ToolResult { id: "i".into(), content: "c".into(), is_error: true, duration_ms: None }).unwrap();
         assert_eq!(r, json!({"type": "tool_result", "id": "i", "content": "c", "isError": true}));
     }
 }

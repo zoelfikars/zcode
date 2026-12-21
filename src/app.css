@@ -147,6 +147,8 @@ details.tool summary:hover { background: var(--panel2); }
 details.tool.ok .ti { color: var(--ok); } details.tool.err .ti, details.tool.denied .ti { color: var(--hot); }
 details.tool b { font-weight: 600; }
 .targ { flex: 1; color: var(--muted); font-family: var(--mono); font-size: 12px; }
+.elapsed { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; flex: none; }
+.turn-time { margin-top: 4px; }
 .badge { font-size: 11px; color: var(--hot); border: 1px solid var(--hot); border-radius: 6px; padding: 0 6px; }
 .tbody { border-top: 1px solid var(--line); }
 .tbody pre { margin: 0; padding: 8px 12px; max-height: 300px; overflow: auto; font: 12px/1.5 var(--mono); background: var(--code); white-space: pre-wrap; overflow-wrap: anywhere; }

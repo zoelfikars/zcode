@@ -212,6 +212,22 @@ fn create_skill(folder: Option<String>, scope: String, name: String, description
 }
 
 #[tauri::command]
+async fn skills_find(repo: String) -> Res<zcode_core::skills::Found> {
+    zcode_core::skills::find(&repo).await
+}
+
+#[tauri::command]
+fn skills_install(folder: Option<String>, scope: String, id: String, paths: Vec<String>) -> Res<Vec<String>> {
+    let folder = folder.filter(|f| !f.trim().is_empty() && !f.starts_with("ssh://"));
+    zcode_core::skills::install(folder.as_deref().map(std::path::Path::new), &scope, &id, &paths)
+}
+
+#[tauri::command]
+fn skills_discard(id: String) {
+    zcode_core::skills::discard(&id);
+}
+
+#[tauri::command]
 fn get_setting(s: State<'_, AppState>, key: String) -> Res<Option<String>> {
     s.core.get_setting(&key)
 }
@@ -263,6 +279,11 @@ async fn send_message(
         core.run_turn_with(&id, &text, &attachments, &pasted, &cancel, move |ev| sink(&ch, ev)).await
     })
     .await
+}
+
+#[tauri::command]
+async fn suggest_next(s: State<'_, AppState>, session_id: String) -> Res<String> {
+    s.core.clone().suggest_next(&session_id).await
 }
 
 #[tauri::command]
@@ -573,6 +594,9 @@ fn main() {
             create_command,
             list_skills,
             create_skill,
+            skills_find,
+            skills_install,
+            skills_discard,
             mcp_list,
             mcp_add,
             mcp_connect,
@@ -583,6 +607,7 @@ fn main() {
             get_messages,
             context_usage,
             send_message,
+            suggest_next,
             stop_generation,
             steer_message,
             compact_session,

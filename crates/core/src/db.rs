@@ -478,7 +478,7 @@ pub(crate) fn repair_tool_pairs(history: Vec<ChatMessage>) -> Vec<ChatMessage> {
         for id in ids {
             let has = tool.parts.iter().any(|p| matches!(p, Part::ToolResult { id: i, .. } if *i == id));
             if !has {
-                tool.parts.push(Part::ToolResult { id, content: "Cancelled: no result was recorded.".into(), is_error: true });
+                tool.parts.push(Part::ToolResult { id, content: "Cancelled: no result was recorded.".into(), is_error: true, duration_ms: None });
             }
         }
         out.push(tool);
@@ -497,7 +497,7 @@ mod tests {
         let h = vec![
             ChatMessage::text("user", "x"),
             ChatMessage { role: "assistant".into(), parts: vec![call("a"), call("b")] },
-            ChatMessage { role: "tool".into(), parts: vec![Part::ToolResult { id: "a".into(), content: "ok".into(), is_error: false }] },
+            ChatMessage { role: "tool".into(), parts: vec![Part::ToolResult { id: "a".into(), content: "ok".into(), is_error: false, duration_ms: None }] },
             ChatMessage { role: "assistant".into(), parts: vec![call("c")] },
         ];
         let r = repair_tool_pairs(h);

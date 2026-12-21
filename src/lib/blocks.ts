@@ -5,31 +5,49 @@ export type Result = Extract<Part, { type: 'tool_result' }>;
 export type Entry = { type: 'call'; call: Call } | { type: 'thinking'; text: string };
 export interface PlanItem { content: string; status: 'pending' | 'in_progress' | 'completed' }
 
+export function formatElapsed(ms: number): string {
+  if (ms < 1_000) return `${ms}ms`;
+  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)}s`;
+  const minutes = Math.floor(ms / 60_000);
+  const seconds = Math.round((ms % 60_000) / 1_000);
+  return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
+}
+
 export type Block =
   | { kind: 'user'; key: string; m: Message }
   | { kind: 'text'; key: string; text: string }
   | { kind: 'thinking'; key: string; text: string }
   | { kind: 'tools'; key: string; entries: Entry[] }
-  | { kind: 'plan'; key: string; title: string; items: PlanItem[] };
+  | { kind: 'plan'; key: string; title: string; items: PlanItem[] }
+  | { kind: 'elapsed'; key: string; ms: number };
 
 /** Susun pesan jadi blok tampilan: tool call berurutan (lintas langkah agent) jadi satu kelompok. */
-export function toBlocks(messages: Message[]): Block[] {
+export function toBlocks(messages: Message[], finalElapsed?: number): Block[] {
   const out: Block[] = [];
   let group: Extract<Block, { kind: 'tools' }> | null = null;
   let plan: Extract<Block, { kind: 'plan' }> | null = null; // hanya checklist terakhir tiap giliran yang tampil
-  const endTurn = () => {
+  let prompt: Message | undefined;
+  let elapsed: number | undefined;
+  const endTurn = (finished = false) => {
     group = null;
     if (plan) out.push(plan);
     plan = null;
+    if (prompt && elapsed !== undefined) {
+      out.push({ kind: 'elapsed', key: `elapsed:${prompt.id}`, ms: finished ? (finalElapsed ?? elapsed) : elapsed });
+    }
+    prompt = undefined;
+    elapsed = undefined;
   };
 
   for (const m of messages) {
+    if (prompt && m.role !== 'user') elapsed = Math.max(elapsed ?? 0, m.createdAt - prompt.createdAt);
     if (m.role === 'tool') continue;
     if (m.role === 'user') {
       // ringkasan di tengah giliran (kompaksi) tidak mengakhiri checklist
       if (m.parts[0]?.type === 'summary') group = null;
       else endTurn();
       out.push({ kind: 'user', key: m.id, m });
+      if (m.parts[0]?.type !== 'summary') prompt = m;
       continue;
     }
     m.parts.forEach((p, i) => {
@@ -51,7 +69,7 @@ export function toBlocks(messages: Message[]): Block[] {
       }
     });
   }
-  endTurn();
+  endTurn(true);
   return out;
 }
 

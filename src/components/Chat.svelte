@@ -11,7 +11,7 @@
   import Thinking from './Thinking.svelte';
   import PlanCard from './PlanCard.svelte';
   import ToolGroup from './ToolGroup.svelte';
-  import { toBlocks } from '../lib/blocks';
+  import { formatElapsed, toBlocks } from '../lib/blocks';
 
   let scroller: HTMLDivElement | undefined = $state();
   let stick = true;
@@ -27,7 +27,15 @@
     return m;
   });
 
-  const blocks = $derived(toBlocks(store.messages));
+  const blocks = $derived(toBlocks(store.messages, store.turnTime?.elapsed));
+  let now = $state(Date.now());
+  $effect(() => {
+    const turn = store.turnTime;
+    if (!turn || turn.elapsed !== undefined) return;
+    now = Date.now();
+    const clock = setInterval(() => (now = Date.now()), 100);
+    return () => clearInterval(clock);
+  });
 
   function onScroll() {
     if (!scroller) return;
@@ -171,6 +179,8 @@
             <div class="msg assistant step"><Avatar role="assistant" /><div class="abody"><Thinking text={block.text} /></div></div>
           {:else if block.kind === 'tools'}
             <div class="msg assistant step"><Avatar role="assistant" /><div class="abody"><ToolGroup entries={block.entries} {results} /></div></div>
+          {:else if block.kind === 'elapsed'}
+            <div class="elapsed turn-time">Elapsed {formatElapsed(block.ms)}</div>
           {:else}
             <div class="msg assistant"><Avatar role="assistant" /><div class="abody"><PlanCard title={block.title} items={block.items} live={store.busy} /></div></div>
           {/if}
@@ -192,6 +202,7 @@
               {#if !store.pending && !store.draft && !store.liveThinking}
                 <div class="working"><span class="spin"></span> {store.statusText || 'Working…'}</div>
               {/if}
+              <div class="elapsed turn-time">Working for {formatElapsed(store.turnTime ? now - store.turnTime.start : 0)}</div>
             </div>
           </div>
         {/if}

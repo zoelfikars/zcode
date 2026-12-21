@@ -39,6 +39,8 @@ class Store {
   perm = $state<Record<string, PermissionRequest[]>>({});
   /** sessionId -> info proses ("Compacting…") */
   status = $state<Record<string, string>>({});
+  /** Waktu giliran per sesi; elapsed diisi saat selesai, gagal, atau dibatalkan. */
+  turnTimes = $state<Record<string, { start: number; elapsed?: number }>>({});
   /** tool call id -> output bash yang sedang mengalir */
   live = $state.raw<Record<string, string>>({});
   /** folder -> daftar file project (untuk @tag) */
@@ -64,6 +66,11 @@ class Store {
   folderPrompt = $state<boolean | 'send'>(false);
   private checkingSsh = false;
   toolsEnabled = $state(true);
+  /** Saran pesan berikutnya di kotak pesan (satu panggilan model singkat tiap giliran selesai). */
+  suggestionsEnabled = $state(true);
+  /** sessionId -> saran pesan berikutnya */
+  suggestions = $state<Record<string, string>>({});
+  private skipSuggest = new Set<string>();
   maxImages = $state(4);
   maxSteps = $state(25);
   sidebarOpen = $state(typeof localStorage === 'undefined' ? true : localStorage.getItem(SIDEBAR_KEY) !== 'closed');
@@ -139,6 +146,9 @@ class Store {
   get statusText(): string {
     return this.activeId ? (this.status[this.activeId] ?? '') : '';
   }
+  get turnTime() {
+    return this.activeId ? this.turnTimes[this.activeId] : undefined;
+  }
   get input(): string {
     return this.activeId ? (this.inputs[this.activeId] ?? '') : '';
   }
@@ -183,6 +193,7 @@ class Store {
     this.draftsLoaded = true;
     try {
       this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
+      this.suggestionsEnabled = (await api.getSetting('suggestions')) !== 'false';
       this.maxImages = Number((await api.getSetting('max_images')) ?? 4);
       this.maxSteps = Number((await api.getSetting('max_steps')) ?? 0);
       this.tools = await api.listTools();
@@ -197,6 +208,39 @@ class Store {
   }
 
   // ---- settings & providers ----
+  async setSuggestionsEnabled(on: boolean) {
+    try {
+      await api.setSetting('suggestions', on ? 'true' : 'false');
+      this.suggestionsEnabled = on;
+      if (!on) this.suggestions = {};
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
+  get suggestion(): string {
+    return this.activeId && !this.busy ? (this.suggestions[this.activeId] ?? '') : '';
+  }
+
+  /** Isi kotak pesan dengan saran (Tab / panah kanan); true kalau ada yang diisi. */
+  acceptSuggestion(): boolean {
+    const text = this.suggestion;
+    if (!text || this.input) return false;
+    this.input = text;
+    delete this.suggestions[this.activeId!];
+    return true;
+  }
+
+  private async suggest(id: string) {
+    if (!this.suggestionsEnabled || this.skipSuggest.delete(id)) return;
+    try {
+      const text = await api.suggestNext(id);
+      if (text && !(id in this.running)) this.suggestions[id] = text;
+    } catch {
+      /* saran hanya pelengkap */
+    }
+  }
+
   async setToolsEnabled(on: boolean) {
     try {
       await api.setSetting('tools', on ? 'true' : 'false');
@@ -346,6 +390,7 @@ class Store {
       closeSessionTerminals(id);
       browser.dropSession(id);
       delete this.inputs[id];
+      delete this.turnTimes[id];
       this.setPasted(id, []);
       await this.reloadSessions();
       if (this.activeId === id) {
@@ -523,12 +568,15 @@ class Store {
   private async run(id: string, op: (on: (e: TurnEvent) => void) => Promise<void>) {
     this.error = '';
     this.running[id] = '';
+    delete this.suggestions[id];
+    this.turnTimes[id] = { start: Date.now() };
     delete this.thinking[id];
     try {
       await op((e) => this.handle(id, e));
     } catch (e) {
       this.fail(e);
     }
+    this.turnTimes[id].elapsed = Date.now() - this.turnTimes[id].start;
     delete this.running[id];
     delete this.thinking[id];
     delete this.perm[id];
@@ -546,9 +594,40 @@ class Store {
     } catch (e) {
       this.fail(e);
     }
+    // pesan yang antre dikirim sebagai giliran berikutnya
+    const [next, ...rest] = this.queued[id] ?? [];
+    if (rest.length) this.queued[id] = rest;
+    else delete this.queued[id];
+    const session = this.sessions.find((s) => s.id === id);
+    if (next && session) await this.send(session, next.text, [], next.pasted);
+    else if (!this.error) void this.suggest(id);
   }
 
   /** Dipanggil tombol kirim / Enter. Sesi project tanpa folder memunculkan alert dulu. */
+  /** sessionId -> pesan yang menunggu giliran selesai; dikirim satu per satu sesudahnya */
+  queued = $state<Record<string, { text: string; pasted: Pasted[] }[]>>({});
+
+  get queue() {
+    return this.queued[this.activeId ?? ''] ?? [];
+  }
+
+  /** Pesan saat agent bekerja: dikirim sebagai giliran berikutnya, begitu yang sekarang selesai. */
+  enqueue() {
+    const a = this.active;
+    const text = this.input.trim();
+    if (!a || (!text && !this.pasted.length) || !(a.id in this.running) || text.startsWith('/')) return;
+    this.queued[a.id] = [...(this.queued[a.id] ?? []), { text, pasted: this.pasted }];
+    this.input = '';
+    this.setPasted(a.id, []);
+  }
+
+  unqueue(i: number) {
+    if (!this.activeId) return;
+    const rest = this.queue.filter((_, n) => n !== i);
+    if (rest.length) this.queued[this.activeId] = rest;
+    else delete this.queued[this.activeId];
+  }
+
   /** Pesan saat agent bekerja: disisipkan di langkah berikutnya, tanpa menghentikan giliran. */
   async steer() {
     const a = this.active;
@@ -676,6 +755,7 @@ class Store {
       await api.clear(id);
       const messages = await api.getMessages(id);
       if (this.activeId === id) this.messages = messages;
+      await this.refreshMeta(id);
     } catch (e) {
       this.fail(e);
     }
@@ -701,7 +781,10 @@ class Store {
   }
 
   stop() {
-    if (this.activeId) api.stop(this.activeId).catch((e) => this.fail(e));
+    if (!this.activeId) return;
+    delete this.queued[this.activeId]; // berhenti berarti antrean ikut dibatalkan
+    this.skipSuggest.add(this.activeId);
+    api.stop(this.activeId).catch((e) => this.fail(e));
   }
 }
 

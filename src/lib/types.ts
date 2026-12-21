@@ -12,6 +12,8 @@ export interface McpStatus {
   id: string; name: string; transport: 'stdio' | 'http'; target: string; enabled: boolean;
   vars: string[]; connected: boolean; tools: string[]; error: string | null;
 }
+export interface SkillCandidate { name: string; description: string; path: string }
+export interface SkillRepo { id: string; skills: SkillCandidate[] }
 export interface Skill { name: string; description: string; scope: 'global' | 'project'; path: string }
 export type Pasted =
   | { type: 'text'; name: string; content: string }
@@ -26,7 +28,7 @@ export type Part =
   | { type: 'text'; text: string }
   | { type: 'thinking'; text: string }
   | { type: 'tool_call'; id: string; name: string; args: Record<string, unknown> | string }
-  | { type: 'tool_result'; id: string; content: string; isError: boolean }
+  | { type: 'tool_result'; id: string; content: string; isError: boolean; durationMs?: number }
   | { type: 'summary'; text: string }
   | { type: 'file'; path: string; content: string; pasted?: boolean }
   | { type: 'image'; name: string; mediaType: string; data: string };

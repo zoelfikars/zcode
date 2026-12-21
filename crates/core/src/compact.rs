@@ -39,6 +39,10 @@ pub(crate) struct Precomputed {
     failures: u32,
 }
 
+const SUGGEST_SYSTEM: &str = "You predict the user's next message in a coding-assistant chat. Output ONLY that message: a short, natural \
+follow-up request (at most 8 words) in the same language as the user's last message, such as the obvious next step. \
+No quotes and no explanation. If there is no clear next step, output nothing.";
+
 const TOOL_RESULT_CAP: usize = 1500;
 const ARGS_CAP: usize = 400;
 
@@ -124,6 +128,34 @@ impl Core {
         emit: &mut (impl FnMut(TurnEvent) + Send),
     ) -> Result<bool> {
         self.compact_with(session_id, false, cancel, emit).await
+    }
+
+    /// Perkiraan pesan berikutnya dari user, untuk saran di kotak pesan. Satu panggilan singkat yang hanya melihat
+    /// pertukaran terakhir (bukan seluruh riwayat), supaya murah. Kosong kalau tidak ada langkah lanjut yang jelas.
+    pub async fn suggest_next(&self, session_id: &str) -> Result<String> {
+        let c = self.conn_info(&self.get_session(session_id)?)?;
+        let rows = self.history_rows(session_id)?;
+        let text_of = |m: &ChatMessage| -> String {
+            m.parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n")
+        };
+        let answered = rows.iter().rposition(|(_, m)| m.role == "assistant" && !text_of(m).trim().is_empty()).ok_or_else(|| Error::msg("belum ada jawaban"))?;
+        let ask = rows[..answered].iter().rev().find(|(_, m)| m.role == "user" && !text_of(m).trim().is_empty()).map(|(_, m)| text_of(m)).unwrap_or_default();
+        let answer: Vec<char> = text_of(&rows[answered].1).chars().collect();
+        let prompt = [ChatMessage::text(
+            "user",
+            &format!("<user>\n{}\n</user>\n<assistant>\n{}\n</assistant>", ask.chars().take(600).collect::<String>(), answer[answer.len().saturating_sub(1500)..].iter().collect::<String>()),
+        )];
+        let (mut text, never) = (String::new(), Notify::new());
+        let mut on = |ev: Event| {
+            if let Event::Delta(t) = ev {
+                text.push_str(&t);
+            }
+        };
+        let call = provider::stream_chat(&self.http, c.kind, &c.base, &c.key, &c.model, SUGGEST_SYSTEM, &prompt, &[], &never, &mut on);
+        tokio::time::timeout(std::time::Duration::from_secs(25), call).await.map_err(|_| Error::msg("saran terlalu lama"))??;
+        let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+        let line = line.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | '“' | '”')).trim_start_matches("- ");
+        Ok(if line.chars().count() > 100 { String::new() } else { line.to_string() })
     }
 
     /// Pesan commit dari diff, memakai model sesi ini. Tidak masuk riwayat chat.
@@ -375,7 +407,7 @@ mod tests {
         });
         h.push(ChatMessage {
             role: "tool".into(),
-            parts: vec![Part::ToolResult { id: "1".into(), content: "x".repeat(10_000), is_error: false }],
+            parts: vec![Part::ToolResult { id: "1".into(), content: "x".repeat(10_000), is_error: false, duration_ms: None }],
         });
         h.push(ChatMessage::text("user", "terakhir-baru"));
         let t = transcript(&h, 100_000);

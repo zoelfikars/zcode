@@ -68,6 +68,14 @@
       </span>
     </label>
 
+    <label class="toggle">
+      <input type="checkbox" checked={store.suggestionsEnabled} onchange={(e) => store.setSuggestionsEnabled(e.currentTarget.checked)} />
+      <span>
+        <b>Suggest the next message</b>
+        <small class="muted">After each answer, one short extra request to the session's model proposes your next message as a faint hint in the message box. Press Tab or → to use it, then Enter to send. It only sees the last exchange.</small>
+      </span>
+    </label>
+
     <div class="tset">
       <b>Images per request</b>
       <small class="muted">Some providers reject requests with too many images. Images you attached are kept first, then the newest screenshots; older ones stay in the session but are not sent. 0 sends no images.</small>

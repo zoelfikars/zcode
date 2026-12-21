@@ -1,5 +1,5 @@
 import { Channel, invoke } from '@tauri-apps/api/core';
-import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, Pasted, GitInfo, GitSshStatus, GitOp, Decision } from './types';
+import type { ContextUsage, Kind, Message, Model, PermissionMode, Provider, Session, SessionKind, ToolInfo, TurnEvent, DirEntry, TermEvent, Change, Commit, RewindPreview, CustomCommand, McpStatus, Skill, SkillRepo, Pasted, GitInfo, GitSshStatus, GitOp, Decision } from './types';
 
 /** Perintah yang mengalirkan event lewat Channel (chat, kompaksi). */
 function stream(cmd: string, args: Record<string, unknown>, onEvent: (e: TurnEvent) => void) {
@@ -67,6 +67,10 @@ export const api = {
   mcpConnect: (id: string) => invoke<McpStatus>('mcp_connect', { id }),
   mcpSetEnabled: (id: string, enabled: boolean) => invoke<void>('mcp_set_enabled', { id, enabled }),
   mcpRemove: (id: string) => invoke<void>('mcp_remove', { id }),
+  findSkills: (repo: string) => invoke<SkillRepo>('skills_find', { repo }),
+  installSkills: (folder: string | null, scope: 'global' | 'project', id: string, paths: string[]) =>
+    invoke<string[]>('skills_install', { folder, scope, id, paths }),
+  discardSkills: (id: string) => invoke<void>('skills_discard', { id }),
   listSkills: (folder: string | null) => invoke<Skill[]>('list_skills', { folder }),
   createSkill: (folder: string | null, scope: 'global' | 'project', name: string, description: string, body: string) =>
     invoke<string>('create_skill', { folder, scope, name, description, body }),
@@ -85,6 +89,7 @@ export const api = {
   sendMessage: (sessionId: string, text: string, attachments: string[], pasted: Pasted[], on: (e: TurnEvent) => void) =>
     stream('send_message', { sessionId, text, attachments, pasted }, on),
   compact: (sessionId: string, on: (e: TurnEvent) => void) => stream('compact_session', { sessionId }, on),
+  suggestNext: (sessionId: string) => invoke<string>('suggest_next', { sessionId }),
   steer: (sessionId: string, text: string) => invoke<void>('steer_message', { sessionId, text }),
   stop: (sessionId: string) => invoke<void>('stop_generation', { sessionId }),
   respondPermission: (requestId: string, decision: Decision) =>

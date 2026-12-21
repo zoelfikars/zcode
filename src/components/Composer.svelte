@@ -141,7 +141,13 @@
       if ((e.key === 'Enter' || e.key === 'Tab') && !e.isComposing) { e.preventDefault(); choose(sel); return; }
       if (e.key === 'Escape') { e.preventDefault(); dismissed = true; return; }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    // saran pesan berikutnya (placeholder): Tab atau panah kanan mengisinya ke kotak pesan
+    if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && !e.isComposing && store.acceptSuggestion()) {
+      e.preventDefault();
+      void tick().then(() => ta?.setSelectionRange(store.input.length, store.input.length));
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(e.ctrlKey || e.metaKey); }
   }
 
   function onPaste(e: ClipboardEvent) {
@@ -163,14 +169,14 @@
     void store.addFiles([...e.dataTransfer!.files]);
   }
 
-  function send() {
+  function send(steer = false) {
     const t = store.input.trim();
     if (!t && !store.pasted.length) return;
     // "/nama" yang persis cocok dengan satu command dijalankan, bukan dikirim ke model.
     const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(t);
     const cmd = m && a ? matchCommands(m[1], a.kind, custom).find((c) => c.name === m[1].toLowerCase()) : undefined;
     if (cmd && !cmd.custom && !m![2]) return void runCommand(cmd);
-    if (store.busy) return void store.steer();
+    if (store.busy) return void (steer ? store.steer() : store.enqueue());
     if (!ready) return;
     if (cmd?.custom) store.input = expandCommand(cmd.custom.body, m![2] ?? '');
     store.submit();
@@ -216,6 +222,14 @@
       <div class="cbox" class:dragging ondrop={onDrop}
         ondragover={(e) => { if (hasFiles(e)) { e.preventDefault(); dragging = true; } }}
         ondragleave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node)) dragging = false; }}>
+        {#if store.queue.length}
+          <div class="chips">
+            {#each store.queue as q, i}
+              <span class="pchip" title="Queued: sent after the current turn"><span class="trunc">Queued · {q.text || q.pasted[0]?.name}</span>
+                <button aria-label="Remove queued message" onclick={() => store.unqueue(i)}>✕</button></span>
+            {/each}
+          </div>
+        {/if}
         {#if store.pasted.length}
           <div class="chips">
             {#each store.pasted as p, i}
@@ -230,7 +244,8 @@
         <textarea bind:this={ta} bind:value={store.input} onpaste={onPaste} oninput={track} onkeydown={onKey} onkeyup={track} onclick={track} rows="1"
           placeholder={!ready ? 'Select a model to start'
             : blocked ? 'Waiting for your permission…'
-            : store.busy ? 'Working… type to steer — Enter sends it at the next step'
+            : store.busy ? 'Working… Enter queues the message, Ctrl+Enter steers the agent at its next step'
+            : store.suggestion ? store.suggestion
             : planning ? 'Plan mode — the agent will not change anything…'
             : a.kind === 'chat' ? 'Message…  (/ for commands)'
             : hasFolder ? 'Ask about this project…  (@ to tag a file, / for commands)'
@@ -246,7 +261,7 @@
           {#if store.busy}
             <button class="send stop" onclick={() => store.stop()} title="Stop"><Icon name="stop" size={14} /></button>
           {:else}
-            <button class="send" onclick={send} disabled={(!store.input.trim() && !store.pasted.length) || !ready} title="Send"><Icon name="up" size={16} /></button>
+            <button class="send" onclick={() => send()} disabled={(!store.input.trim() && !store.pasted.length) || !ready} title="Send"><Icon name="up" size={16} /></button>
           {/if}
         </div>
       </div>

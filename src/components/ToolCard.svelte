@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Part } from '../lib/types';
+  import { formatElapsed } from '../lib/blocks';
   import DiffView from './DiffView.svelte';
   import Icon from './Icon.svelte';
 
@@ -70,6 +71,7 @@
     <span class="targ trunc">{summary}</span>
     {#if awaiting}<span class="badge wait">needs permission</span>{/if}
     {#if denied}<span class="badge">denied</span>{/if}
+    {#if result?.durationMs !== undefined}<span class="elapsed" title="Elapsed time">{formatElapsed(result.durationMs)}</span>{/if}
   </summary>
   {#if !awaiting}
     <div class="tbody">

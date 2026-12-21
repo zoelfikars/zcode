@@ -580,6 +580,8 @@ async fn edit_rewinds_history_and_optionally_files() {
     e.turn("halo").await;
     core.clear_session(&e.s.id).unwrap();
     assert!(core.get_messages(&e.s.id).unwrap().is_empty());
+    let usage = core.context_usage(&e.s.id).unwrap();
+    assert!(!usage.exact && usage.message_tokens == 0, "context harus ikut reset setelah clear");
     e.cleanup();
 }
 
@@ -778,6 +780,7 @@ async fn skills_are_listed_and_subagent_is_read_only() {
     let msgs = e.core.get_messages(&e.s.id).unwrap();
     let report = msgs.iter().rev().find(|m| m.role == "tool").unwrap();
     assert!(report.parts[0]["content"].as_str().unwrap().starts_with("Selesai."));
+    assert!(report.parts[0]["durationMs"].as_u64().is_some(), "durasi task harus tersimpan");
     assert!(!serde_json::to_string(&report.parts).unwrap().contains("ISI-SKILL"));
     e.cleanup();
 }
@@ -903,6 +906,7 @@ async fn tool_calls_in_one_response_run_at_the_same_time() {
     let tool = msgs.iter().find(|m| m.role == "tool").unwrap();
     assert_eq!(tool.parts.len(), 2);
     assert_eq!((tool.parts[0]["id"].as_str(), tool.parts[1]["id"].as_str()), (Some("p1"), Some("p2")), "urutan hasil mengikuti urutan panggilan");
+    assert!(tool.parts[0]["durationMs"].as_u64().is_some(), "durasi tool harus tersimpan");
     e.cleanup();
 }
 
@@ -948,5 +952,20 @@ async fn a_stream_that_stalls_ends_the_turn_with_an_error_and_keeps_the_partial_
     let evs = tokio::time::timeout(std::time::Duration::from_secs(600), e.turn("macet-diam")).await.expect("giliran harus berakhir");
     assert!(evs.iter().any(|ev| matches!(ev, TurnEvent::Saved { message } if message.role == "assistant")), "pesan parsial harus sampai ke UI: {evs:?}");
     assert!(errors(&evs).iter().any(|m| m.contains("stalled")), "{evs:?}");
+    e.cleanup();
+}
+
+#[tokio::test]
+async fn suggests_the_next_message_from_the_last_exchange_only() {
+    let e = setup("suggest").await;
+    e.turn("halo").await;
+    e.turn("kabar baru").await;
+    let before = e.bodies.lock().unwrap().len();
+    let text = e.core.suggest_next(&e.s.id).await.unwrap();
+    assert_eq!(text, "Halo dunia", "balasan model dipakai apa adanya sebagai saran");
+    let bodies = e.bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), before + 1);
+    let body = bodies.last().unwrap();
+    assert!(body.contains("<user>") && body.contains("kabar baru") && !body.contains("\"halo\""), "hanya pertukaran terakhir yang dikirim: {body}");
     e.cleanup();
 }

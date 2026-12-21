@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api, errText } from '../lib/api';
   import { store } from '../lib/store.svelte';
-  import type { Skill } from '../lib/types';
+  import type { Skill, SkillRepo } from '../lib/types';
 
   const folder = store.active?.folder || null;
 
@@ -16,7 +16,50 @@
   const load = () => api.listSkills(folder).then((l) => (list = l)).catch((e) => (error = errText(e)));
   load();
 
-  const close = () => (store.showSkills = false);
+  // pasang dari repository GitHub / Git
+  let repo = $state('');
+  let finding = $state(false);
+  let found = $state<SkillRepo | null>(null);
+  let picked = $state<string[]>([]);
+  let note = $state('');
+
+  async function find(e: SubmitEvent) {
+    e.preventDefault();
+    error = note = '';
+    finding = true;
+    try {
+      found = await api.findSkills(repo);
+      picked = found.skills.map((s) => s.path);
+    } catch (err) {
+      error = errText(err);
+    } finally {
+      finding = false;
+    }
+  }
+
+  function dropFound() {
+    if (found) api.discardSkills(found.id).catch(() => {});
+    found = null;
+  }
+
+  async function install() {
+    if (!found) return;
+    error = '';
+    try {
+      const done = await api.installSkills(folder, scope, found.id, picked);
+      note = `Installed: ${done.join(', ')}`;
+      dropFound();
+      repo = '';
+      await load();
+    } catch (err) {
+      error = errText(err);
+    }
+  }
+
+  const close = () => {
+    dropFound();
+    store.showSkills = false;
+  };
 
   async function create(e: SubmitEvent) {
     e.preventDefault();
@@ -51,6 +94,37 @@
     {:else}
       <p class="muted">None yet.</p>
     {/each}
+
+    <h3>Install from GitHub</h3>
+    {#if found}
+      <p class="muted small">Found {found.skills.length} skill{found.skills.length === 1 ? '' : 's'} in <code>{repo}</code>. Pick the ones to install.</p>
+      {#each found.skills as s (s.path)}
+        <label class="crow">
+          <input type="checkbox" checked={picked.includes(s.path)}
+            onchange={(e) => (picked = e.currentTarget.checked ? [...picked, s.path] : picked.filter((p) => p !== s.path))} />
+          <code>{s.name}</code><span class="cdesc">{s.description}<small class="muted">{s.path || '(repository root)'}</small></span>
+        </label>
+      {/each}
+      <label>Save to
+        <select bind:value={scope}>
+          {#if folder}<option value="project">This project</option>{/if}
+          <option value="global">All projects (home folder)</option>
+        </select>
+      </label>
+      <div class="arow">
+        <button type="button" onclick={dropFound}>Cancel</button>
+        <button class="primary" disabled={!picked.length} onclick={install}>Install {picked.length} skill{picked.length === 1 ? '' : 's'}</button>
+      </div>
+    {:else}
+      <form onsubmit={find}>
+        <label>Repository
+          <input bind:value={repo} placeholder="owner/repo or a Git URL" autocomplete="off" spellcheck="false" disabled={finding} />
+        </label>
+        <p class="muted small">A GitHub <code>owner/repo</code> or a Git repository URL (https or ssh; private repos use your git credentials). Every folder with a <code>SKILL.md</code> is offered.</p>
+        <div class="arow"><button class="primary" type="submit" disabled={!repo.trim() || finding}>{finding ? 'Fetching…' : 'Find skills'}</button></div>
+      </form>
+    {/if}
+    {#if note}<p class="muted">{note}</p>{/if}
 
     {#if adding}
       <form onsubmit={create}>
