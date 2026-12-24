@@ -25,6 +25,10 @@
 
   const project = $derived(store.active?.kind === 'project' && store.active.folder ? store.active : null);
 
+  function start(e: PointerEvent) {
+    e.preventDefault();
+    dragging = true;
+  }
   function resize(e: PointerEvent) {
     if (!dragging) return;
     width = Math.round(Math.min(Math.max(window.innerWidth - e.clientX, 280), window.innerWidth * 0.65));
@@ -36,11 +40,10 @@
   }
 </script>
 
-<svelte:window onpointermove={resize} onpointerup={end} />
+<svelte:window onpointermove={resize} onpointerup={end} onpointercancel={end} />
 
 <aside class="panel" class:hidden={!store.panel} class:dragging style:width="{width}px">
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="grip" onpointerdown={(e) => { e.preventDefault(); dragging = true; }}></div>
+  <div class="grip" role="button" aria-label="Resize panel" tabindex="0" onpointerdown={start} onkeydown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && !e.defaultPrevented) { e.preventDefault(); start(e as unknown as PointerEvent); } }}></div>
   <div class="ptabs">
     {#each TABS as t}
       <button class:on={store.panel === t.id} onclick={() => (store.panel = t.id)}>{t.label}</button>

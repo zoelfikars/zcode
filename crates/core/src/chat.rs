@@ -184,6 +184,12 @@ pub(crate) struct Conn {
     pub provider_id: String,
 }
 
+impl Drop for Conn {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.key);
+    }
+}
+
 /// Emit yang dipakai bersama oleh stream dan semua tool yang berjalan bersamaan.
 type Emitter<'a> = std::sync::Mutex<&'a mut (dyn FnMut(TurnEvent) + Send)>;
 
@@ -316,7 +322,7 @@ Present your plan and ask the user to approve it and switch out of plan mode to 
         let web = self.browser.get().filter(|_| tools_on && browser::handles(&call.name));
         let needs = match web {
             // localhost bebas; halaman lain (tujuan atau yang sedang terbuka) perlu izin
-            Some(_) if call.name == "terminal_read" => false,
+            Some(_) if call.name == "terminal_read" => self.terminal_read_ask(),
             Some(_) if call.name == "browser_open" => !browser::is_local(call.args["url"].as_str().unwrap_or("")),
             Some(b) => {
                 let url = b.url(session_id);

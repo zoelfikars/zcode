@@ -126,14 +126,17 @@ fn auth(kind: Kind, req: RequestBuilder, key: &str) -> RequestBuilder {
     }
 }
 
-async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
+async fn check(resp: reqwest::Response, key: &str) -> Result<reqwest::Response> {
     let status = resp.status();
     if status.is_success() {
         return Ok(resp);
     }
     let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
     let body = resp.text().await.unwrap_or_default();
-    let message: String = body.chars().take(500).collect();
+    let mut message: String = body.chars().take(500).collect();
+    if !key.is_empty() {
+        message = message.replace(key, "[REDACTED]");
+    }
     Err(Error::Api { status: status.as_u16(), message, retry_after })
 }
 
@@ -145,7 +148,7 @@ pub async fn fetch_models(client: &Client, kind: Kind, base: &str, key: &str) ->
         Kind::OpenAi => format!("{base}/models"),
         Kind::Anthropic => format!("{base}/v1/models?limit=1000"),
     };
-    let resp = check(auth(kind, client.get(url), key).send().await?).await?;
+    let resp = check(auth(kind, client.get(url), key).send().await?, key).await?;
     let v: Value = resp.json().await?;
     Ok(parse_models(&v))
 }
@@ -626,7 +629,7 @@ pub async fn stream_chat(
 
     let send = auth(kind, client.post(url), key).json(&body).send();
     let resp = tokio::select! {
-        r = tokio::time::timeout(HEADERS_TIMEOUT, send) => check(r.map_err(|_| Error::msg("stream stalled: no response from the server"))??).await?,
+        r = tokio::time::timeout(HEADERS_TIMEOUT, send) => check(r.map_err(|_| Error::msg("stream stalled: no response from the server"))??, key).await?,
         _ = cancel.notified() => return Ok(StreamResult { cancelled: true, ..Default::default() }),
     };
 

@@ -13,6 +13,9 @@
   let busy = $state(false);
   let note = $state('');
   let refreshing = $state<string | null>(null);
+  let editingKey = $state<string | null>(null);
+  let newKey = $state('');
+  let savingKey = $state(false);
   let tab = $state<'tools' | 'mcp' | 'providers' | 'shortcuts'>('tools');
 
   function onKind() {
@@ -24,12 +27,26 @@
     note = '';
     try {
       const err = await store.addProvider(name, kind, baseUrl, apiKey);
+      apiKey = '';
       note = err ? `Provider saved, but fetching models failed: ${err}` : '';
-      if (!err) { name = ''; baseUrl = ''; apiKey = ''; }
+      if (!err) { name = ''; baseUrl = ''; }
     } catch (e) {
       note = errText(e);
     }
     busy = false;
+  }
+
+  async function saveKey(id: string) {
+    savingKey = true;
+    note = '';
+    try {
+      await store.updateProviderKey(id, newKey);
+      newKey = '';
+      editingKey = null;
+    } catch (e) {
+      note = errText(e);
+    }
+    savingKey = false;
   }
 
   async function refresh(id: string) {
@@ -65,6 +82,14 @@
       <span>
         <b>Enable tools</b>
         <small class="muted">The model can read, search and edit files and run commands in the project folder (edits and commands ask for permission). Plain chats only get web search and web page reading.</small>
+      </span>
+    </label>
+
+    <label class="toggle">
+      <input type="checkbox" checked={store.terminalReadAsk} onchange={(e) => store.setTerminalReadAsk(e.currentTarget.checked)} />
+      <span>
+        <b>Ask permission before AI reads Terminal</b>
+        <small class="muted">When enabled, the model must ask before calling <code>terminal_read</code> so sensitive output in your terminal is never read silently.</small>
       </span>
     </label>
 
@@ -113,12 +138,20 @@
         <div class="prow">
           <div class="pinfo">
             <b>{p.name}</b> <small>{p.kind}</small>
+            {#if p.hasKey}<small class="oktag">Key saved</small>{:else}<small class="muted">No key</small>{/if}
             <div class="muted trunc">{p.baseUrl}</div>
           </div>
           <span class="muted">{store.models[p.id]?.length ?? 0} models</span>
+          <button onclick={() => { editingKey = editingKey === p.id ? null : p.id; newKey = ''; }}>{editingKey === p.id ? 'Cancel' : 'Key'}</button>
           <button onclick={() => refresh(p.id)} disabled={refreshing === p.id}>{refreshing === p.id ? '…' : 'Refresh'}</button>
           <button class="danger" onclick={() => store.deleteProvider(p.id)}>Delete</button>
         </div>
+        {#if editingKey === p.id}
+          <form class="pkeyrow" onsubmit={(e) => { e.preventDefault(); void saveKey(p.id); }}>
+            <input type="password" bind:value={newKey} placeholder="New API key (leave empty to clear)" autocomplete="off" />
+            <button class="primary" disabled={savingKey}>{savingKey ? '…' : 'Save key'}</button>
+          </form>
+        {/if}
       {:else}
         <p class="muted">No providers yet. Add one below — models are fetched automatically from <code>GET /models</code>.</p>
       {/each}
@@ -138,7 +171,7 @@
           <input bind:value={baseUrl} required
             placeholder={kind === 'openai' ? 'http://localhost:20128/v1' : 'https://api.anthropic.com'} />
         </label>
-        <label class="wide">API key <small class="muted">(stored in Windows Credential Manager)</small>
+        <label class="wide">API key <small class="muted">(stored in OS Keyring / Credential Manager)</small>
           <input type="password" bind:value={apiKey} placeholder="sk-…" autocomplete="off" />
         </label>
       </div>

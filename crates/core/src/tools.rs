@@ -986,19 +986,20 @@ pub async fn run_bash_live(folder: &Path, args: &Value, cancel: &tokio::sync::No
         }
         c
     };
-    let mut cmd = match remote(folder) {
+    let (mut cmd, _askpass) = match remote(folder) {
         Some(r) => {
             // Memutus ssh tidak selalu menghentikan proses di server, jadi server juga diberi batas waktu.
             let (dir, run, secs) = (ssh::quote(&r.path), ssh::quote(&a.command), timeout.as_secs());
             let script = format!("cd {dir} || exit 1; if command -v timeout >/dev/null; then exec timeout {secs} sh -c {run}; else exec sh -c {run}; fi");
-            r.command(&script).into()
+            let (c, g) = r.command(&script);
+            (tokio::process::Command::from(c), g)
         }
         None => {
             let mut c = local();
             c.current_dir(folder);
             #[cfg(unix)]
             c.process_group(0); // kill_tree mematikan lewat process group
-            c
+            (c, None)
         }
     };
     cmd.stdin(std::process::Stdio::null())

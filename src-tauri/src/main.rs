@@ -43,6 +43,11 @@ fn delete_provider(s: State<'_, AppState>, id: String) -> Res<()> {
 }
 
 #[tauri::command]
+fn update_provider_key(s: State<'_, AppState>, id: String, api_key: String) -> Res<()> {
+    s.core.update_provider_key(&id, &api_key)
+}
+
+#[tauri::command]
 fn list_models(s: State<'_, AppState>, provider_id: String) -> Res<Vec<Model>> {
     s.core.list_models(&provider_id)
 }
@@ -528,6 +533,11 @@ async fn api_save(folder: String, data: zcode_core::apitester::ApiStoreData) -> 
 }
 
 #[tauri::command]
+async fn api_reveal_secret(env_id: String, var_id: String) -> Res<String> {
+    blocking(move || zcode_core::apitester::reveal_secret(&env_id, &var_id)).await
+}
+
+#[tauri::command]
 async fn api_send(
     s: State<'_, AppState>,
     folder: String,
@@ -597,6 +607,7 @@ fn main() {
             list_providers,
             add_provider,
             delete_provider,
+            update_provider_key,
             list_models,
             refresh_models,
             set_model_window,
@@ -662,6 +673,7 @@ fn main() {
             term_close,
             api_load,
             api_save,
+            api_reveal_secret,
             api_send,
         ]))
         .build(tauri::generate_context!())

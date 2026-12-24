@@ -64,7 +64,9 @@ class Browser {
     const on = new Channel<HostEvent>();
     on.onmessage = (e) => {
       if (e.type === 'terminal') {
-        const text = readTerminal(e.session, e.terminal, e.lines);
+        const text = store.terminalMuted
+          ? 'Terminal reading is muted by the user.'
+          : readTerminal(e.session, e.terminal, e.lines);
         invoke('terminal_reply', { request: e.request, text }).catch((err) => store.fail(err));
         return;
       }

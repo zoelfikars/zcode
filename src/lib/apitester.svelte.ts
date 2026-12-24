@@ -234,8 +234,16 @@ export class ApiProjectState {
   }
 
   async flush() {
+    clearTimeout(this.saveTimer);
+    this.saveTimer = undefined;
     try {
       await api.apiSave(this.folder, $state.snapshot(this.data));
+      for (const env of this.data.environments) {
+        for (const v of env.vars) {
+          if (v.secret && v.value) v.hasValue = true;
+          else if (!v.secret) v.hasValue = !!v.value;
+        }
+      }
     } catch (e) {
       this.error = errText(e);
     }
@@ -307,6 +315,7 @@ export class ApiProjectState {
     if (this.sending) return;
     this.sending = true;
     this.error = '';
+    if (this.saveTimer) await this.flush();
     const resolved = resolveRequest($state.snapshot(this.draft), $state.snapshot(this.activeEnv));
     const started = Date.now();
     try {

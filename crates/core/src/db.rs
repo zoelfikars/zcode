@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS providers(
@@ -134,6 +135,22 @@ impl Core {
         secrets::delete(id)
     }
 
+    pub fn update_provider_key(&self, id: &str, api_key: &str) -> Result<()> {
+        let exists: bool = self
+            .conn()
+            .query_row("SELECT 1 FROM providers WHERE id=?1", [id], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(Error::msg("provider tidak ditemukan"));
+        }
+        if api_key.is_empty() {
+            secrets::delete(id)
+        } else {
+            secrets::set(id, api_key)
+        }
+    }
+
     // ---------- models ----------
 
     pub fn list_models(&self, provider_id: &str) -> Result<Vec<Model>> {
@@ -165,8 +182,10 @@ impl Core {
             .optional()?
             .ok_or_else(|| Error::msg("provider tidak ditemukan"))?;
         let kind = Kind::parse(&kind)?;
-        let key = secrets::get(provider_id)?.unwrap_or_default();
-        let fetched = provider::fetch_models(&self.http, kind, &base, &key).await?;
+        let mut key = secrets::get(provider_id)?.unwrap_or_default();
+        let fetched = provider::fetch_models(&self.http, kind, &base, &key).await;
+        key.zeroize();
+        let fetched = fetched?;
         if fetched.is_empty() {
             return Err(Error::msg("provider tidak mengembalikan model apa pun"));
         }
@@ -255,6 +274,10 @@ impl Core {
             0 => usize::MAX,
             n => n,
         }
+    }
+
+    pub fn terminal_read_ask(&self) -> bool {
+        self.get_setting("terminal_read_ask").ok().flatten().map(|v| v == "true").unwrap_or(true)
     }
 
     // ---------- sessions ----------

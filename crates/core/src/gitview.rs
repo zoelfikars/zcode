@@ -247,17 +247,14 @@ pub fn ssh_status(folder: &Path) -> Result<SshStatus> {
     Ok(SshStatus { remote, host, keys, is_ssh, on_remote })
 }
 
-fn push_env(status: &SshStatus, unlock: Option<&Unlock>) -> Result<Vec<(String, String)>> {
+fn push_env(status: &SshStatus, unlock: Option<&Unlock>) -> Result<(Vec<(String, String)>, Option<ssh::AskpassGuard>)> {
     let mut env = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        env.push(("SSH_ASKPASS".into(), exe.to_string_lossy().into_owned()));
-        env.push(("SSH_ASKPASS_REQUIRE".into(), "force".into()));
-    }
     if cfg!(unix) && std::env::var_os("DISPLAY").is_none() {
         env.push(("DISPLAY".into(), ":0".into()));
     }
     env.push(("GIT_SSH_VARIANT".into(), "ssh".into()));
 
+    let mut guard = None;
     let selected = unlock.map(|u| (u.key_path.clone(), u.passphrase.clone())).or_else(|| {
         UNLOCKED.lock().ok().and_then(|keys| keys.get(&status.remote).cloned())
     });
@@ -267,19 +264,20 @@ fn push_env(status: &SshStatus, unlock: Option<&Unlock>) -> Result<Vec<(String, 
             return Err(Error::msg("file SSH key tidak ditemukan"));
         }
         let key = key.to_string_lossy().into_owned();
-        env.push(("ZCODE_KEY_PATH".into(), key.clone()));
-        env.push(("ZCODE_KEY_PASSPHRASE".into(), passphrase));
+        if let Some(g) = ssh::AskpassGuard::passphrase(key.clone(), passphrase) {
+            for (k, v) in g.envs() {
+                env.push((k.into(), v));
+            }
+            guard = Some(g);
+        }
         env.push(("GIT_SSH_COMMAND".into(), format!("ssh -i {} -o IdentitiesOnly=yes", ssh::quote(&key))));
         if let Some(unlock) = unlock
             && unlock.remember
         {
             UNLOCKED.lock().map_err(|_| Error::msg("gagal menyimpan session SSH"))?.insert(status.remote.clone(), (key, unlock.passphrase.clone()));
         }
-    } else {
-        env.push(("ZCODE_KEY_PATH".into(), String::new()));
-        env.push(("ZCODE_KEY_PASSPHRASE".into(), String::new()));
     }
-    Ok(env)
+    Ok((env, guard))
 }
 
 fn push(root: &Path, unlock: Option<Unlock>) -> Result<()> {
@@ -289,7 +287,7 @@ fn push(root: &Path, unlock: Option<Unlock>) -> Result<()> {
     let status = ssh_status(root)?;
     let has_upstream = info(root)?.upstream;
     let args: &[&str] = if has_upstream { &["push", "-q"] } else { &["push", "-q", "-u", "origin", "HEAD"] };
-    let env = push_env(&status, unlock.as_ref())?;
+    let (env, _guard) = push_env(&status, unlock.as_ref())?;
     match git_with_env(root, args, &env) {
         Ok(_) => Ok(()),
         Err(e) => {

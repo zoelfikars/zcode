@@ -4,39 +4,132 @@
 use crate::error::{Error, Result};
 use crate::secrets;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
-const ASKPASS: &str = "ZCODE_ASKPASS";
+const ASKPASS_ADDR: &str = "ZCODE_ASKPASS_ADDR";
+const ASKPASS_TOKEN: &str = "ZCODE_ASKPASS_TOKEN";
 
-/// Dipanggil paling awal oleh aplikasi: kalau dijalankan ssh sebagai askpass, cetak password dan selesai.
+enum AskSecret {
+    Password(Option<String>),
+    Passphrase { key_path: String, secret: String },
+}
+
+pub(crate) struct AskpassGuard {
+    addr: SocketAddr,
+    token: String,
+    done: Arc<AtomicBool>,
+    secret: Arc<Mutex<AskSecret>>,
+}
+
+impl AskpassGuard {
+    fn start(secret: AskSecret) -> Option<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let addr = listener.local_addr().ok()?;
+        let token = crate::db::new_id();
+        let done = Arc::new(AtomicBool::new(false));
+        let secret = Arc::new(Mutex::new(secret));
+        let (t_tok, t_done, t_sec) = (token.clone(), done.clone(), secret.clone());
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if t_done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&stream);
+                let (mut tok_line, mut q_line) = (String::new(), String::new());
+                if reader.read_line(&mut tok_line).is_err() || reader.read_line(&mut q_line).is_err() {
+                    continue;
+                }
+                if tok_line.trim_end_matches(['\r', '\n']) != t_tok {
+                    continue;
+                }
+                let question = q_line.trim_end_matches(['\r', '\n']);
+                let asked = question.to_lowercase();
+                let mut reply = None;
+                if let Ok(mut guard) = t_sec.lock() {
+                    match &mut *guard {
+                        AskSecret::Password(opt) if asked.contains("password") => {
+                            reply = opt.take();
+                            t_done.store(true, Ordering::SeqCst);
+                        }
+                        AskSecret::Passphrase { key_path, secret } if asked.contains("passphrase") => {
+                            let name = std::path::Path::new(key_path.as_str())
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if !secret.is_empty() && !name.is_empty() && (question.contains(key_path.as_str()) || question.contains(&name)) {
+                                reply = Some(secret.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(mut val) = reply {
+                    let mut w = stream;
+                    let _ = writeln!(w, "{val}");
+                    val.zeroize();
+                }
+                if t_done.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        });
+        Some(Self { addr, token, done, secret })
+    }
+
+    pub(crate) fn password(secret: String) -> Option<Self> {
+        Self::start(AskSecret::Password(Some(secret)))
+    }
+
+    pub(crate) fn passphrase(key_path: String, secret: String) -> Option<Self> {
+        Self::start(AskSecret::Passphrase { key_path, secret })
+    }
+
+    pub(crate) fn envs(&self) -> Vec<(&'static str, String)> {
+        let Ok(exe) = std::env::current_exe() else { return vec![] };
+        vec![
+            ("SSH_ASKPASS", exe.to_string_lossy().into_owned()),
+            ("SSH_ASKPASS_REQUIRE", "force".into()),
+            (ASKPASS_ADDR, self.addr.to_string()),
+            (ASKPASS_TOKEN, self.token.clone()),
+        ]
+    }
+}
+
+impl Drop for AskpassGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.secret.lock() {
+            match &mut *guard {
+                AskSecret::Password(Some(s)) => s.zeroize(),
+                AskSecret::Password(None) => {}
+                AskSecret::Passphrase { secret, .. } => secret.zeroize(),
+            }
+        }
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+    }
+}
+
+/// Dipanggil paling awal oleh aplikasi: kalau dijalankan ssh sebagai askpass, ambil password dari socket lokal dan selesai.
 /// Mengembalikan kode keluar; `None` = bukan dipanggil ssh.
 pub fn askpass() -> Option<i32> {
-    let question = std::env::args().nth(1).unwrap_or_default();
-    let asked = question.to_lowercase();
-    if asked.contains("passphrase") {
-        let passphrase = std::env::var("ZCODE_KEY_PASSPHRASE").ok()?;
-        let expected = std::env::var("ZCODE_KEY_PATH").ok()?;
-        let name = std::path::Path::new(&expected)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if passphrase.is_empty() || name.is_empty() || (!question.contains(&expected) && !question.contains(&name)) {
-            return Some(1);
-        }
-        println!("{passphrase}");
-        return Some(0);
-    }
-    let password = std::env::var(ASKPASS).ok()?;
-    // hanya pertanyaan password; konfirmasi host tidak dijawab
-    Some(if asked.contains("password") {
-        println!("{password}");
-        0
-    } else {
-        1
-    })
+    let addr = std::env::var(ASKPASS_ADDR).ok()?;
+    let token = std::env::var(ASKPASS_TOKEN).ok()?;
+    let question = std::env::args().nth(1).unwrap_or_default().replace(['\r', '\n'], " ");
+    let mut stream = TcpStream::connect(addr).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    writeln!(stream, "{token}\n{question}").ok()?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).ok()?;
+    let secret = line.trim_end_matches(['\r', '\n']);
+    Some(if secret.is_empty() { 1 } else { println!("{secret}"); 0 })
 }
 
 /// Batas satu operasi file/git; sesudahnya proses ssh dimatikan supaya tidak ada yang menggantung.
@@ -163,17 +256,13 @@ impl Remote {
         }
     }
 
-    /// Kalau ada password: ssh diminta menanyakannya ke aplikasi ini sendiri (lihat `askpass`).
-    /// Dikirim lewat environment proses ssh, yang tidak diteruskan ke server.
+    /// Kalau ada password: ssh diminta menanyakannya ke aplikasi ini lewat socket lokal satu-kali pakai.
+    pub(crate) fn askpass_guard(&self) -> Option<AskpassGuard> {
+        self.password().and_then(AskpassGuard::password)
+    }
+
     pub fn envs(&self) -> Vec<(&'static str, String)> {
-        match (self.password(), std::env::current_exe()) {
-            (Some(password), Ok(exe)) => vec![
-                ("SSH_ASKPASS", exe.to_string_lossy().into_owned()),
-                ("SSH_ASKPASS_REQUIRE", "force".into()),
-                (ASKPASS, password),
-            ],
-            _ => vec![],
-        }
+        vec![]
     }
 
     pub(crate) fn track(&self, pid: u32) -> Tracked {
@@ -199,25 +288,26 @@ impl Remote {
     }
 
     /// Proses yang menjalankan `script` dengan `sh` di server, tanpa pernah bertanya apa pun.
-    pub fn command(&self, script: &str) -> Command {
+    pub(crate) fn command(&self, script: &str) -> (Command, Option<AskpassGuard>) {
         #[cfg(not(test))]
-        let mut c = {
+        let (mut c, guard) = {
             let mut c = Command::new("ssh");
-            let envs = self.envs();
+            let guard = self.askpass_guard();
+            let envs = guard.as_ref().map(AskpassGuard::envs).unwrap_or_default();
             // tanpa password tersimpan jangan sampai ssh menunggu ketikan yang tidak akan datang
             c.args(["-o", if envs.is_empty() { "BatchMode=yes" } else { "NumberOfPasswordPrompts=1" }]);
             c.args(self.args()).arg(format!("sh -c {}", quote(script))).envs(envs);
-            c
+            (c, guard)
         };
         // tes: tidak ada server SSH, skripnya dijalankan di mesin ini
         #[cfg(test)]
-        let mut c = {
+        let (mut c, guard) = {
             let mut c = Command::new("sh");
             c.args(["-c", script]);
-            c
+            (c, None)
         };
         crate::tools::new_group(&mut c);
-        c
+        (c, guard)
     }
 
     pub fn run(&self, script: &str, input: Option<&[u8]>) -> Result<Vec<u8>> {
@@ -225,8 +315,8 @@ impl Remote {
     }
 
     pub(crate) fn run_for(&self, script: &str, input: Option<&[u8]>, timeout: Duration) -> Result<Vec<u8>> {
-        let mut child = self
-            .command(script)
+        let (mut cmd, _guard) = self.command(script);
+        let mut child = cmd
             .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -395,6 +485,26 @@ mod tests {
     use super::*;
     use crate::tools;
     use serde_json::json;
+
+    #[test]
+    fn askpass_socket_transfers_secret_once_and_zeroizes() {
+        let guard = AskpassGuard::password("rahasia-ssh".into()).unwrap();
+        let envs = guard.envs();
+        let addr = &envs.iter().find(|(k, _)| *k == ASKPASS_ADDR).unwrap().1;
+        let tok = &envs.iter().find(|(k, _)| *k == ASKPASS_TOKEN).unwrap().1;
+        let mut s = TcpStream::connect(addr).unwrap();
+        writeln!(s, "{tok}\nuser@host's password:").unwrap();
+        let mut out = String::new();
+        BufReader::new(s).read_line(&mut out).unwrap();
+        assert_eq!(out.trim(), "rahasia-ssh");
+        // kedua kali harus kosong atau ditolak karena sekali pakai
+        let mut out2 = String::new();
+        if let Ok(mut s2) = TcpStream::connect(addr) {
+            let _ = writeln!(s2, "{tok}\nuser@host's password:");
+            let _ = BufReader::new(s2).read_line(&mut out2);
+        }
+        assert!(out2.is_empty());
+    }
 
     #[test]
     fn remembered_password_expires() {

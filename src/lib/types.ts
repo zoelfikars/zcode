@@ -78,7 +78,7 @@ export type GitOp =
   | { type: 'switch' | 'create'; branch: string }
   | { type: 'fetch' | 'pull' | 'push' | 'stash' | 'stashPop' };
 
-export interface KvItem { id: string; key: string; value: string; enabled: boolean; secret?: boolean }
+export interface KvItem { id: string; key: string; value: string; enabled: boolean; secret?: boolean; hasValue?: boolean }
 export interface FormItem { id: string; key: string; value: string; kind: 'text' | 'file'; enabled: boolean }
 export type ApiAuth =
   | { type: 'none' }

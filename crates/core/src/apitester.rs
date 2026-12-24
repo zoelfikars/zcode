@@ -11,6 +11,8 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroize;
+
 const API_FILE: &str = ".zcode/api.json";
 const MAX_STORE_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_RESP_BYTES: usize = 10 * 1024 * 1024;
@@ -25,6 +27,8 @@ pub struct KvItem {
     pub enabled: bool,
     #[serde(default)]
     pub secret: bool,
+    #[serde(default)]
+    pub has_value: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,33 +132,22 @@ fn secret_account(env_id: &str, var_id: &str) -> String {
 }
 
 pub fn load(root: &Path) -> Result<ApiStoreData> {
-    let bytes = match remote(root) {
-        Some(r) => match r.read(API_FILE, MAX_STORE_BYTES) {
-            Ok(crate::ssh::Read::File(b)) => b,
-            Ok(_) => return Err(Error::msg("invalid api store path")),
-            Err(_) => return Ok(ApiStoreData::default()),
-        },
-        None => {
-            let p = root.join(API_FILE);
-            if !p.exists() {
-                return Ok(ApiStoreData::default());
-            }
-            std::fs::read(p)?
-        }
-    };
-    if bytes.is_empty() {
-        return Ok(ApiStoreData::default());
-    }
-    let mut data: ApiStoreData =
-        serde_json::from_slice(&bytes).map_err(|e| Error::msg(format!("invalid {API_FILE}: {e}")))?;
+    let mut data = load_raw(root)?;
     for env in &mut data.environments {
         for var in &mut env.vars {
             if var.secret {
-                var.value = secrets::get(&secret_account(&env.id, &var.id))?.unwrap_or_default();
+                var.has_value = secrets::get(&secret_account(&env.id, &var.id))?.is_some_and(|v| !v.is_empty());
+                var.value.clear();
+            } else {
+                var.has_value = !var.value.is_empty();
             }
         }
     }
     Ok(data)
+}
+
+pub fn reveal_secret(env_id: &str, var_id: &str) -> Result<String> {
+    Ok(secrets::get(&secret_account(env_id, var_id))?.unwrap_or_default())
 }
 
 pub fn save(root: &Path, data: &ApiStoreData) -> Result<()> {
@@ -165,9 +158,16 @@ pub fn save(root: &Path, data: &ApiStoreData) -> Result<()> {
         for var in &mut env.vars {
             if var.secret {
                 let acc = secret_account(&env.id, &var.id);
-                secrets::set(&acc, &var.value)?;
+                if !var.value.is_empty() {
+                    secrets::set(&acc, &var.value)?;
+                    var.has_value = true;
+                } else if !var.has_value {
+                    let _ = secrets::delete(&acc);
+                }
                 kept.insert(acc);
-                var.value.clear();
+                var.value.zeroize();
+            } else {
+                var.has_value = false;
             }
         }
     }
@@ -204,7 +204,8 @@ fn load_raw(root: &Path) -> Result<ApiStoreData> {
     let bytes = match remote(root) {
         Some(r) => match r.read(API_FILE, MAX_STORE_BYTES) {
             Ok(crate::ssh::Read::File(b)) => b,
-            _ => return Ok(ApiStoreData::default()),
+            Ok(_) => return Err(Error::msg("invalid api store path")),
+            Err(_) => return Ok(ApiStoreData::default()),
         },
         None => {
             let p = root.join(API_FILE);
@@ -217,7 +218,7 @@ fn load_raw(root: &Path) -> Result<ApiStoreData> {
     if bytes.is_empty() {
         return Ok(ApiStoreData::default());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    serde_json::from_slice(&bytes).map_err(|e| Error::msg(format!("invalid {API_FILE}: {e}")))
 }
 
 fn has_gitignore_entry(content: &str) -> bool {
@@ -346,15 +347,19 @@ fn resolve_text(input: &str, vars: &HashMap<String, String>) -> String {
 }
 
 pub async fn send(default_http: &Client, folder: &Path, env_id: Option<&str>, mut req: ApiRequest) -> Result<ApiResponse> {
+    let mut secret_vals: Vec<String> = Vec::new();
     if let Some(eid) = env_id {
-        let store = load(folder).unwrap_or_default();
+        let store = load_raw(folder).unwrap_or_default();
         if let Some(env) = store.environments.into_iter().find(|e| e.id == eid) {
-            let vars: HashMap<String, String> = env
-                .vars
-                .into_iter()
-                .filter(|v| v.enabled && v.secret && !v.key.trim().is_empty())
-                .map(|v| (v.key.trim().to_string(), v.value))
-                .collect();
+            let mut vars: HashMap<String, String> = HashMap::new();
+            for v in env.vars {
+                if v.enabled && v.secret && !v.key.trim().is_empty() {
+                    if let Ok(Some(val)) = secrets::get(&secret_account(&env.id, &v.id)) {
+                        secret_vals.push(val.clone());
+                        vars.insert(v.key.trim().to_string(), val);
+                    }
+                }
+            }
             if !vars.is_empty() {
                 req.url = resolve_text(&req.url, &vars);
                 for h in &mut req.headers {
@@ -392,8 +397,31 @@ pub async fn send(default_http: &Client, folder: &Path, env_id: Option<&str>, mu
                     ApiBody::None => {}
                 }
             }
+            for (_, mut val) in vars {
+                val.zeroize();
+            }
         }
     }
+    let res = send_inner(default_http, req).await;
+    let out = match res {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let mut msg = e.to_string();
+            for s in &secret_vals {
+                if !s.is_empty() {
+                    msg = msg.replace(s, "[REDACTED]");
+                }
+            }
+            Err(Error::msg(msg))
+        }
+    };
+    for s in &mut secret_vals {
+        s.zeroize();
+    }
+    out
+}
+
+async fn send_inner(default_http: &Client, req: ApiRequest) -> Result<ApiResponse> {
     let method = Method::from_bytes(req.method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|_| Error::msg(format!("invalid method: {}", req.method)))?;
     let mut url = normalize_url(&req.url)?;
@@ -572,7 +600,7 @@ mod tests {
             method: "POST".into(),
             url: format!("http://{addr}/echo?k=1"),
             params: vec![],
-            headers: vec![KvItem { id: "h1".into(), key: "X-Test".into(), value: "1".into(), enabled: true, secret: false }],
+            headers: vec![KvItem { id: "h1".into(), key: "X-Test".into(), value: "1".into(), enabled: true, secret: false, has_value: true }],
             auth: ApiAuth::Bearer { token: "tok".into() },
             body: ApiBody::Raw { format: "json".into(), text: r#"{"a":1}"#.into() },
             insecure: false,
@@ -586,7 +614,7 @@ mod tests {
             environments: vec![ApiEnv {
                 id: "e1".into(),
                 name: "Dev".into(),
-                vars: vec![KvItem { id: "v1".into(), key: "SECRET_KEY".into(), value: "super-secret".into(), enabled: true, secret: true }],
+                vars: vec![KvItem { id: "v1".into(), key: "SECRET_KEY".into(), value: "super-secret".into(), enabled: true, secret: true, has_value: true }],
             }],
             active_env_id: Some("e1".into()),
             history: vec![],
@@ -596,7 +624,9 @@ mod tests {
         assert!(!raw.contains("super-secret"));
         let loaded = load(&dir).unwrap();
         assert_eq!(loaded.collections.len(), 1);
-        assert_eq!(loaded.environments[0].vars[0].value, "super-secret");
+        assert!(loaded.environments[0].vars[0].value.is_empty());
+        assert!(loaded.environments[0].vars[0].has_value);
+        assert_eq!(reveal_secret("e1", "v1").unwrap(), "super-secret");
         assert!(std::fs::read_to_string(dir.join(".gitignore")).unwrap().contains(".zcode/api.json"));
         let _ = std::fs::remove_dir_all(&dir);
     }

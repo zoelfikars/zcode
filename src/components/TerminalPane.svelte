@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { store } from '../lib/store.svelte';
   import { terminalGroup, type TermState } from '../lib/terminals.svelte';
   import Icon from './Icon.svelte';
 
@@ -28,6 +29,12 @@
     </div>
   {/each}
   <button class="icon-btn" title="New terminal" onclick={() => group.add()}><Icon name="plus" size={14} /></button>
+  <span class="sp"></span>
+  <button class="small" class:term-muted={store.terminalMuted}
+    title={store.terminalMuted ? 'AI cannot read terminal output (click to unmute)' : 'Block AI from reading terminal output'}
+    onclick={() => (store.terminalMuted = !store.terminalMuted)}>
+    <Icon name="lock" size={12} /> {store.terminalMuted ? 'AI Muted' : 'Mute AI'}
+  </button>
 </div>
 
 {#if group.active}

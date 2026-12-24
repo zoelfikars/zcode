@@ -66,6 +66,8 @@ class Store {
   folderPrompt = $state<boolean | 'send'>(false);
   private checkingSsh = false;
   toolsEnabled = $state(true);
+  terminalReadAsk = $state(true);
+  terminalMuted = $state(false);
   /** Saran pesan berikutnya di kotak pesan (satu panggilan model singkat tiap giliran selesai). */
   suggestionsEnabled = $state(true);
   /** sessionId -> saran pesan berikutnya */
@@ -193,6 +195,7 @@ class Store {
     this.draftsLoaded = true;
     try {
       this.toolsEnabled = (await api.getSetting('tools')) !== 'false';
+      this.terminalReadAsk = (await api.getSetting('terminal_read_ask')) !== 'false';
       this.suggestionsEnabled = (await api.getSetting('suggestions')) !== 'false';
       this.maxImages = Number((await api.getSetting('max_images')) ?? 4);
       this.maxSteps = Number((await api.getSetting('max_steps')) ?? 0);
@@ -251,6 +254,15 @@ class Store {
     }
   }
 
+  async setTerminalReadAsk(on: boolean) {
+    try {
+      await api.setSetting('terminal_read_ask', on ? 'true' : 'false');
+      this.terminalReadAsk = on;
+    } catch (e) {
+      this.fail(e);
+    }
+  }
+
   async setMaxImages(n: number) {
     n = Math.min(Math.max(Math.round(n) || 0, 0), 100);
     try {
@@ -298,6 +310,11 @@ class Store {
     await this.reloadProviders();
     await this.reloadSessions();
     if (this.active) await this.refreshCtx();
+  }
+
+  async updateProviderKey(id: string, apiKey: string) {
+    await api.updateProviderKey(id, apiKey);
+    await this.reloadProviders();
   }
 
   // ---- sessions ----

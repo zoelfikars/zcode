@@ -130,8 +130,16 @@ const handlers: Record<string, (a: Any) => Any> = {
   list_providers: () => providers,
   list_models: (a) => models[a.providerId] ?? [],
   refresh_models: (a) => models[a.providerId] ?? [],
-  add_provider: (a) => ({ id: id(), name: a.name, kind: a.kind, baseUrl: a.baseUrl, hasKey: !!a.apiKey }),
+  add_provider: (a) => {
+    const p = { id: id(), name: a.name, kind: a.kind, baseUrl: a.baseUrl, hasKey: !!a.apiKey };
+    providers.push(p);
+    return p;
+  },
   delete_provider: () => null,
+  update_provider_key: (a) => {
+    const p = providers.find((x) => x.id === a.id);
+    if (p) p.hasKey = !!a.apiKey;
+  },
   set_model_window: () => null,
   list_sessions: () => [...sessions].sort((x, y) => y.updatedAt - x.updatedAt),
   create_session: (a) => {
@@ -218,6 +226,7 @@ const handlers: Record<string, (a: Any) => Any> = {
   git_branch: () => 'main',
   api_load: () => ({ collections: [{ id: 'c1', name: 'Default', requests: [] }], environments: [], activeEnvId: null, history: [] }),
   api_save: () => null,
+  api_reveal_secret: () => 'mock-secret',
   api_send: () => ({ status: 200, statusText: 'OK', headers: [['content-type', 'application/json']], body: '{"ok":true}', isBase64: false, contentType: 'application/json', durationMs: 12, sizeBytes: 11, finalUrl: 'http://localhost' }),
   send_message: sendMessage,
   browser: () => null,

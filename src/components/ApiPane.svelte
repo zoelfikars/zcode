@@ -1,7 +1,8 @@
 <script lang="ts">
   import { open } from '@tauri-apps/plugin-dialog';
+  import { api, errText } from '../lib/api';
   import { apiState, blankReq, formItem, kv, parseCurl, parseParamsFromUrl, syncUrlWithParams, toCurl } from '../lib/apitester.svelte';
-  import type { ApiBody, ApiRequest, FormItem, KvItem } from '../lib/types';
+  import type { ApiBody, FormItem, KvItem } from '../lib/types';
   import Icon from './Icon.svelte';
 
   let { folder }: { folder: string } = $props();
@@ -123,6 +124,38 @@
     }
     showSavePop = !showSavePop;
   }
+
+  async function toggleReveal(envId: string, v: KvItem) {
+    if (revealed[v.id]) {
+      revealed[v.id] = false;
+      if (v.value) {
+        await st.flush();
+        v.value = '';
+      }
+      return;
+    }
+    if (v.hasValue && !v.value) {
+      try {
+        v.value = await api.apiRevealSecret(envId, v.id);
+      } catch (e) {
+        st.error = errText(e);
+        return;
+      }
+    }
+    revealed[v.id] = true;
+  }
+
+  function toggleSecret(v: KvItem) {
+    if (v.secret) {
+      if (v.hasValue && !v.value) v.hasValue = false;
+      v.secret = false;
+      revealed[v.id] = false;
+    } else {
+      v.secret = true;
+      v.hasValue = !!v.value;
+    }
+    st.scheduleSave();
+  }
 </script>
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -208,11 +241,15 @@
             <div class="api-kv">
               <input type="checkbox" bind:checked={v.enabled} onchange={() => st.scheduleSave()} />
               <input bind:value={v.key} placeholder="KEY" oninput={() => st.scheduleSave()} />
-              <input type={v.secret && !revealed[v.id] ? 'password' : 'text'} bind:value={v.value} placeholder={v.secret ? 'secret' : 'value'} oninput={() => st.scheduleSave()} autocomplete="off" />
+              <input type={v.secret && !revealed[v.id] ? 'password' : 'text'} bind:value={v.value}
+                placeholder={v.secret ? (v.hasValue ? '•••••• (saved)' : 'secret') : 'value'}
+                oninput={() => { if (v.secret && revealed[v.id] && !v.value) v.hasValue = false; st.scheduleSave(); }}
+                onblur={async () => { if (v.secret && !revealed[v.id] && v.value) { await st.flush(); v.value = ''; } }}
+                autocomplete="off" />
               {#if v.secret}
-                <button class="icon-btn" title={revealed[v.id] ? 'Hide' : 'Show'} onclick={() => (revealed[v.id] = !revealed[v.id])}><Icon name="eye" size={13} /></button>
+                <button class="icon-btn" title={revealed[v.id] ? 'Hide' : 'Show'} onclick={() => void toggleReveal(activeEnv.id, v)}><Icon name="eye" size={13} /></button>
               {/if}
-              <button class="icon-btn" class:sec-on={v.secret} title={v.secret ? 'Secret (stored in OS keyring)' : 'Mark as secret (store in OS keyring)'} onclick={() => { v.secret = !v.secret; st.scheduleSave(); }}><Icon name="lock" size={13} /></button>
+              <button class="icon-btn" class:sec-on={v.secret} title={v.secret ? 'Secret (stored in OS keyring)' : 'Mark as secret (store in OS keyring)'} onclick={() => toggleSecret(v)}><Icon name="lock" size={13} /></button>
               <button class="icon-btn" onclick={() => { activeEnv.vars.splice(i, 1); st.scheduleSave(); }}>×</button>
             </div>
           {/each}

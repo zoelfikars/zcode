@@ -154,6 +154,7 @@ pub struct Terminal {
     writer: Mutex<Box<dyn Write + Send>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
+    _askpass: Option<crate::ssh::AskpassGuard>,
 }
 
 /// Proses bisa mewarisi flag "abaikan Ctrl+C" dari induknya (mis. dijalankan dari task runner), dan shell
@@ -197,12 +198,16 @@ impl Terminal {
         } else {
             CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".into()))
         };
+        let mut _askpass = None;
         match ssh {
             Some(r) => {
                 cmd = CommandBuilder::new("ssh");
                 cmd.args(std::iter::once("-t".to_string()).chain(r.args()));
-                for (k, v) in r.envs() {
-                    cmd.env(k, v);
+                _askpass = r.askpass_guard();
+                if let Some(g) = &_askpass {
+                    for (k, v) in g.envs() {
+                        cmd.env(k, v);
+                    }
                 }
                 cmd.arg(format!("cd {} && exec \"${{SHELL:-sh}}\" -l", crate::ssh::quote(&r.path)));
             }
@@ -249,7 +254,7 @@ impl Terminal {
             on(TermEvent::Exit { code });
         });
 
-        Ok(Terminal { master, writer: Mutex::new(writer), killer: Mutex::new(killer), pid })
+        Ok(Terminal { master, writer: Mutex::new(writer), killer: Mutex::new(killer), pid, _askpass })
     }
 
     /// Ketikan / paste dari user.

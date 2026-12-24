@@ -13,6 +13,7 @@ export const api = {
   addProvider: (name: string, kind: Kind, baseUrl: string, apiKey: string) =>
     invoke<Provider>('add_provider', { name, kind, baseUrl, apiKey }),
   deleteProvider: (id: string) => invoke<void>('delete_provider', { id }),
+  updateProviderKey: (id: string, apiKey: string) => invoke<void>('update_provider_key', { id, apiKey }),
   listModels: (providerId: string) => invoke<Model[]>('list_models', { providerId }),
   refreshModels: (providerId: string) => invoke<Model[]>('refresh_models', { providerId }),
   setModelWindow: (providerId: string, model: string, window: number) =>
@@ -56,6 +57,7 @@ export const api = {
   gitShow: (folder: string, hash: string) => invoke<string>('git_show', { folder, hash }),
   apiLoad: (folder: string) => invoke<ApiStoreData>('api_load', { folder }),
   apiSave: (folder: string, data: ApiStoreData) => invoke<void>('api_save', { folder, data }),
+  apiRevealSecret: (envId: string, varId: string) => invoke<string>('api_reveal_secret', { envId, varId }),
   apiSend: (folder: string, envId: string | null, request: ApiRequest) => invoke<ApiResponse>('api_send', { folder, envId, request }),
   clear: (sessionId: string) => invoke<void>('clear_session', { sessionId }),
   rewindPreview: (sessionId: string, messageId: string) => invoke<RewindPreview>('rewind_preview', { sessionId, messageId }),

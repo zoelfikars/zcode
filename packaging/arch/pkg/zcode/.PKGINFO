@@ -6,9 +6,9 @@ xdata = pkgtype=pkg
 pkgver = 0.1.0-1
 pkgdesc = AI coding agent
 url = 
-builddate = 1797852455
+builddate = 1797863129
 packager = Unknown Packager
-size = 14343422
+size = 14383230
 arch = x86_64
 license = custom
 depend = webkit2gtk-4.1
