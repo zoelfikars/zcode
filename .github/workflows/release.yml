@@ -100,6 +100,6 @@ jobs:
           name: zcode ${{ github.ref_name }}
           files: |
             release/windows/*
-            release/linux/*
+            release/linux/**
             release/arch/*
           draft: false
