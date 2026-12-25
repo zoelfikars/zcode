@@ -1,6 +1,7 @@
 <script module lang="ts">
   import { Compartment } from '@codemirror/state';
   const language = new Compartment();
+  const wrap = new Compartment();
 </script>
 
 <script lang="ts">
@@ -17,7 +18,6 @@
 
   function mount(parent: HTMLElement) {
     const current = tab;
-    let wrapped = false;
     let view: EditorView | null = null;
     if (!current.state) {
       current.state = EditorState.create({
@@ -26,12 +26,12 @@
           basicSetup,
           oneDark,
           language.of([]),
-          EditorView.lineWrapping.of(false),
+          wrap.of([]),
           keymap.of([
             { key: 'Mod-s', preventDefault: true, run: () => (void editor.save(folder, current), true) },
             { key: 'Mod-w', preventDefault: true, run: () => (current.dirty || editor.close(folder, current.path), true) },
             indentWithTab,
-            { key: 'Alt-z', preventDefault: true, run: () => { wrapped = !wrapped; view?.dispatch({ effects: EditorView.lineWrapping.reconfigure(wrapped) }); return true; } },
+            { key: 'Alt-z', preventDefault: true, run: (v) => (v.dispatch({ effects: wrap.reconfigure(wrap.get(v.state) === EditorView.lineWrapping ? [] : EditorView.lineWrapping) }), true) },
           ]),
           EditorView.updateListener.of((u) => {
             current.state = u.state;

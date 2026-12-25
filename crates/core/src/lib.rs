@@ -30,3 +30,8 @@ pub mod workspace;
 
 pub use db::Core;
 pub use error::{Error, Result};
+
+#[allow(deprecated)]
+pub fn init_tls() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}

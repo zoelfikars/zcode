@@ -15,6 +15,8 @@ services:
       - node-modules:/app/node_modules
       # cache crate Rust
       - cargo:/usr/local/cargo
+      # cache hasil kompilasi Rust supaya tidak build dari nol setiap kali
+      - target:/app/target
 
   arch:
     build:
@@ -32,6 +34,7 @@ services:
 volumes:
   node-modules:
   cargo:
+  target:
   node-modules-arch:
   cargo-arch:
   pnpm-arch:

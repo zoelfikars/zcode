@@ -584,6 +584,7 @@ fn guard(inner: impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static) -> 
 }
 
 fn main() {
+    zcode_core::init_tls();
     if let Some(code) = zcode_core::ssh::askpass() {
         std::process::exit(code);
     }

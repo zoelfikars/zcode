@@ -8,15 +8,22 @@ depends=(webkit2gtk-4.1 gtk3 libayatana-appindicator)
 makedepends=(rust nodejs pnpm)
 options=(!debug !lto)
 
+PROFILE=${PROFILE:-fast}
+
 build() {
   cd "$startdir/../.."
   pnpm install --frozen-lockfile
-  pnpm tauri build --no-bundle
+  if [ "${PROFILE:-fast}" = release ]; then
+    pnpm tauri build --no-bundle
+  else
+    pnpm build
+    cargo build --profile "$PROFILE" -p zcode --features tauri/custom-protocol
+  fi
 }
 
 package() {
   cd "$startdir/../.."
-  install -Dm755 "${CARGO_TARGET_DIR:-target}/release/zcode" "$pkgdir/usr/bin/zcode"
+  install -Dm755 "${CARGO_TARGET_DIR:-target}/$PROFILE/zcode" "$pkgdir/usr/bin/zcode"
   install -Dm644 src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/zcode.png"
   install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/zcode.desktop" <<D
 [Desktop Entry]
