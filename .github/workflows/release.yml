@@ -27,10 +27,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm tauri build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: zcode-windows
-          path: src-tauri/target/release/bundle/nsis/*
+          path: target/release/bundle/nsis/*
 
   linux:
     runs-on: ubuntu-latest
@@ -52,13 +52,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: pnpm tauri build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: zcode-linux
           path: |
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/rpm/*.rpm
-            src-tauri/target/release/bundle/appimage/*.AppImage
+            target/release/bundle/deb/*.deb
+            target/release/bundle/rpm/*.rpm
+            target/release/bundle/appimage/*.AppImage
 
   arch:
     runs-on: ubuntu-latest
@@ -70,7 +70,7 @@ jobs:
       - run: docker run --rm -e PROFILE=release -v "${{ github.workspace }}:/app:rw" zcode-arch-builder
       - run: sudo chown -R $(id -u):$(id -g) .
         if: always()
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: zcode-arch
           path: target/arch/*.pkg.tar.zst
@@ -80,15 +80,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: zcode-windows
           path: release/windows
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: zcode-linux
           path: release/linux
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: zcode-arch
           path: release/arch
