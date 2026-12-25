@@ -8,6 +8,7 @@
   const MAX = 50;
   let query = $state('');
   let sel = $state(0);
+  let inputEl: HTMLInputElement | undefined = $state();
   const all = $derived(store.files[folder] ?? []);
   const lowered = $derived(all.map((f) => f.toLowerCase()));
   // kosong: file yang sedang terbuka dulu, lalu sisanya
@@ -17,6 +18,7 @@
     return [...new Set([...open, ...all.slice(0, MAX)])].slice(0, MAX);
   });
   $effect(() => { query; sel = 0; });
+  $effect(() => { editor.quick; inputEl?.focus(); });
 
   function close() {
     editor.quick = false;
@@ -42,7 +44,7 @@
 <div class="qoback" onclick={close}>
   <div class="qo" onclick={(e) => e.stopPropagation()}>
     <!-- svelte-ignore a11y_autofocus -->
-    <input autofocus bind:value={query} onkeydown={onKey} placeholder="Go to file…" spellcheck="false" aria-label="Go to file" />
+    <input bind:this={inputEl} bind:value={query} onkeydown={onKey} placeholder="Go to file…" spellcheck="false" aria-label="Go to file" />
     <div class="qolist">
       {#each hits as f, i (f)}
         <button class="tnode" class:sel={i === sel} title={f} onclick={() => pick(f)}>
