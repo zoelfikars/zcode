@@ -10,7 +10,7 @@
   import { languages } from '@codemirror/language-data';
   import { EditorState } from '@codemirror/state';
   import { oneDark } from '@codemirror/theme-one-dark';
-  import { keymap, lineWrapping } from '@codemirror/view';
+  import { keymap } from '@codemirror/view';
   import { basicSetup, EditorView } from 'codemirror';
   import { editor, type Tab } from '../lib/editor.svelte';
 
@@ -32,7 +32,7 @@
             { key: 'Mod-s', preventDefault: true, run: () => (void editor.save(folder, current), true) },
             { key: 'Mod-w', preventDefault: true, run: () => (current.dirty || editor.close(folder, current.path), true) },
             indentWithTab,
-            { key: 'Alt-z', preventDefault: true, run: () => { wrapped = !wrapped; view?.dispatch({ effects: wrap.reconfigure(wrapped ? lineWrapping() : []) }); return true; } },
+            { key: 'Alt-z', preventDefault: true, run: () => { wrapped = !wrapped; view?.dispatch({ effects: wrap.reconfigure(wrapped ? EditorView.lineWrapping.of(true) : EditorView.lineWrapping.of(false)) }); return true; } },
           ]),
           EditorView.updateListener.of((u) => {
             current.state = u.state;
