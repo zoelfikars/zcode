@@ -1,7 +1,6 @@
 <script module lang="ts">
   import { Compartment } from '@codemirror/state';
   const language = new Compartment();
-  const wrap = new Compartment();
 </script>
 
 <script lang="ts">
@@ -27,12 +26,12 @@
           basicSetup,
           oneDark,
           language.of([]),
-          wrap.of([]),
+          EditorView.lineWrapping.of(false),
           keymap.of([
             { key: 'Mod-s', preventDefault: true, run: () => (void editor.save(folder, current), true) },
             { key: 'Mod-w', preventDefault: true, run: () => (current.dirty || editor.close(folder, current.path), true) },
             indentWithTab,
-            { key: 'Alt-z', preventDefault: true, run: () => { wrapped = !wrapped; view?.dispatch({ effects: wrap.reconfigure(wrapped ? EditorView.lineWrapping.of(true) : EditorView.lineWrapping.of(false)) }); return true; } },
+            { key: 'Alt-z', preventDefault: true, run: () => { wrapped = !wrapped; view?.dispatch({ effects: EditorView.lineWrapping.reconfigure(wrapped) }); return true; } },
           ]),
           EditorView.updateListener.of((u) => {
             current.state = u.state;
