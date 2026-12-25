@@ -98,5 +98,8 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: zcode ${{ github.ref_name }}
-          files: release/windows/* release/linux/* release/arch/*
+          files: |
+            release/windows/*
+            release/linux/*
+            release/arch/*
           draft: false
